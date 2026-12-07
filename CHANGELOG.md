@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.11.1
+
+* Reduced GPU/XLA memory usage during training by contracting
+  `diag(C Cov(z) C^T)` via `(D_obs, D^2)` in `Poisson.eloglik` and
+  `GaussianObservationMstep`, checkpointing `batch_elbo` in flattened chunks
+  via `jax.lax.map`, reusing one Cholesky factorization in `Gaussian.eloglik`,
+  removing an unused scan output in `_site_filter`, and avoiding unusable
+  `batch` buffer donation in `train_step`.
+
 ## 0.11.0
 
 * **Default behavior change:** `MVN` now defaults to
