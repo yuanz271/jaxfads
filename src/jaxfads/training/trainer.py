@@ -11,6 +11,7 @@ import json
 import math
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import equinox as eqx
@@ -166,32 +167,25 @@ def batch_elbo(
 
     Notes
     -----
-    Evaluates ELBO in checkpointed chunks along the flattened ``(N * T)``
-    axis via ``jax.lax.map`` so per-step Cholesky/KL intermediates are not
-    retained simultaneously across the full batch-time tensor during backward
-    differentiation while preserving batched GPU throughput.
+    The function uses jax.vmap to vectorize across both batch (N) and
+    sequence (T) dimensions, generating appropriate random keys for
+    each computation.
     """
-    batch_size, n_steps = observations.shape[:2]
-    keys = jr.split(key, (batch_size, n_steps))
-    times_b = jnp.broadcast_to(times, (batch_size, n_steps))
-    flat = jax.tree.map(
-        lambda x: x.reshape(batch_size * n_steps, *x.shape[2:]),
-        (keys, times_b, posterior_moments, predicted_moments, observations),
-    )
-    step_fn = eqx.filter_checkpoint(
-        lambda x: vi.elbo(
-            x[0],
-            x[1],
-            x[2],
-            x[3],
-            x[4],
-            eloglik=model.observation.eloglik,
-            approx=model.approx,
-            mc_size=model.conf.mc_size,
-            beta=beta,
+    _elbo = jax.vmap(
+        jax.vmap(
+            partial(
+                vi.elbo,
+                eloglik=model.observation.eloglik,
+                approx=model.approx,
+                mc_size=model.conf.mc_size,
+                beta=beta,
+            )
         )
-    )
-    return lax.map(step_fn, flat, batch_size=512).reshape(batch_size, n_steps)
+    )  # (batch, seq)
+
+    keys = jr.split(key, observations.shape[:2])
+
+    return _elbo(keys, times, posterior_moments, predicted_moments, observations)
 
 
 def _loss_and_forward(model, batch, model_key, elbo_key, *, beta):
@@ -508,6 +502,8 @@ def _run_training_loop(
 ):
     """Run minibatch optimization followed by ordered model transformations."""
 
+    # Pack non-returned (batch, key) as arg 0 so donate="all-except-first"
+    # donates only (model, opt_state, step) without unusable-buffer warnings.
     @eqx.filter_jit(donate="all-except-first")
     def train_step(batch_and_key, model, opt_state, step):
         batch, key = batch_and_key
@@ -518,7 +514,7 @@ def _run_training_loop(
 
         beta = beta_schedule(step) if beta_schedule is not None else 1.0
 
-        def eval_loss(current_model):
+        def loss_fn(current_model):
             key_loss, key_forward = jr.split(key)
             elbo_key = jr.fold_in(key_loss, 0)
             loss, forward = _loss_and_forward(
@@ -528,13 +524,7 @@ def _run_training_loop(
                 loss = loss + regularizer(current_model)
             return loss, forward
 
-        if model_transformations:
-            (loss, forward), grads = eqx.filter_value_and_grad(eval_loss, has_aux=True)(
-                model
-            )
-        else:
-            loss, grads = eqx.filter_value_and_grad(lambda m: eval_loss(m)[0])(model)
-            forward = None
+        (loss, forward), grads = eqx.filter_value_and_grad(loss_fn, has_aux=True)(model)
         params = eqx.filter(model, eqx.is_inexact_array)
         updates, opt_state = optimizer.update(grads, opt_state, params)
         model = eqx.apply_updates(model, updates)

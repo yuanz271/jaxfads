@@ -8,11 +8,10 @@ from jax import numpy as jnp
 from jax import random as jrnd
 from omegaconf import OmegaConf
 
-from jaxfads import XFADS, vi
+from jaxfads import XFADS
 from jaxfads.observations import GLM  # noqa: F401 — register GLM subclass
 from jaxfads.training import GaussianObservationMstep, MVNNoiseMstep, batch_loss, train
 from jaxfads.training.msteps import gaussian_observation_stat
-from jaxfads.training.trainer import batch_elbo
 
 
 @pytest.mark.parametrize("kl_warmup_steps", [0, 1, 4, 10])
@@ -535,35 +534,3 @@ def test_gaussian_observation_stat_matches_dense_diag(
     dense_var = jax.vmap(jax.vmap(lambda cov: jnp.diag(C @ cov @ C.T)))(cov_z)
     expected = (y - mean_y) ** 2 + dense_var
     chex.assert_trees_all_close(stat, expected, rtol=1e-5, atol=1e-5)
-
-
-def test_batch_elbo_chunked_matches_unrolled_across_remainder(gaussian_model_conf):
-    """Chunked lax.map batch_elbo matches elementwise vi.elbo across remainder sizes."""
-    model = XFADS(gaussian_model_conf, jrnd.key(0))
-    n_trials, n_steps, obs_dim = 11, 53, 10  # 583 = 512 + 71
-    t = jnp.broadcast_to(jnp.arange(n_steps), (n_trials, n_steps))
-    y = jrnd.normal(jrnd.key(2), (n_trials, n_steps, obs_dim))
-    u = jnp.zeros((n_trials, n_steps, 1))
-    c = jnp.zeros((n_trials, n_steps, 0))
-    _, moment, moment_p = model(t, y, u, c, key=jrnd.key(3))
-
-    elbo_key = jrnd.key(4)
-    got = batch_elbo(model, elbo_key, t, moment, moment_p, y, beta=0.7)
-
-    keys = jrnd.split(elbo_key, (n_trials, n_steps))
-    expected = jax.vmap(
-        jax.vmap(
-            lambda k, ti, m, mp, yi: vi.elbo(
-                k,
-                ti,
-                m,
-                mp,
-                yi,
-                model.observation.eloglik,
-                model.approx,
-                mc_size=model.conf.mc_size,
-                beta=0.7,
-            )
-        )
-    )(keys, t, moment, moment_p, y)
-    chex.assert_trees_all_close(got, expected, rtol=1e-5, atol=1e-5)

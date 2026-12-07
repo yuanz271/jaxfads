@@ -11,6 +11,7 @@ from jax import numpy as jnp
 
 from ..constraints import _EPS, _MIN_VARIANCE, unconstrain_positive
 from ..distributions.mvn import MVN
+from ..observations import _quadratic_diag
 
 
 def _validate_update_rate(update_rate: float) -> float:
@@ -34,12 +35,7 @@ def gaussian_observation_stat(t, y, moment, approx, readout):
     mean_z, cov_z = unpack(moment)
     mean_y = jax.vmap(jax.vmap(readout))(t, mean_z)
     residual_sq = (y - mean_y) ** 2
-    C = readout.weight
-    CC = C[:, :, None] * C[:, None, :]
-    d_obs, d_state = C.shape
-    propagated_var = (
-        cov_z.reshape(-1, d_state * d_state) @ CC.reshape(d_obs, -1).T
-    ).reshape(*cov_z.shape[:-2], d_obs)
+    propagated_var = _quadratic_diag(readout.weight, cov_z)
     return residual_sq + propagated_var
 
 

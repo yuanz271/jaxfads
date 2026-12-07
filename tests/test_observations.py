@@ -151,6 +151,16 @@ def test_quadratic_diag_matches_dense_diag():
         rtol=1e-5,
         atol=1e-5,
     )
+    cov_batched = jnp.stack([cov_full, 2.0 * cov_full], axis=0)
+    chex.assert_trees_all_close(
+        _quadratic_diag(C, cov_batched),
+        jnp.stack(
+            [jnp.diag(C @ cov_full @ C.T), jnp.diag(C @ (2.0 * cov_full) @ C.T)],
+            axis=0,
+        ),
+        rtol=1e-5,
+        atol=1e-5,
+    )
 
 
 def test_gaussian_eloglik_matches_dense_mvn():

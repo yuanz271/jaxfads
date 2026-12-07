@@ -13,7 +13,7 @@ import equinox as eqx
 from jax import Array
 from jax import numpy as jnp
 from jax import random as jrnd
-from jax.scipy.linalg import cho_solve
+from jax.scipy.linalg import solve_triangular
 
 from .base import Approx, Observation
 from .constraints import _EPS, _MIN_VARIANCE, constrain_positive, unconstrain_positive
@@ -27,8 +27,13 @@ def _quadratic_diag(C: Array, cov_z: Array) -> Array:
     """Compute diag(C @ Σ_z @ C.T) without materialising (D_obs, D_obs)."""
     if cov_z.ndim == 1:
         return (C**2) @ cov_z
+    d_obs, d_state = C.shape
     CC = C[:, :, None] * C[:, None, :]
-    return CC.reshape(C.shape[0], -1) @ cov_z.reshape(-1)
+    if cov_z.ndim == 2:
+        return CC.reshape(d_obs, -1) @ cov_z.reshape(-1)
+    return (cov_z.reshape(-1, d_state * d_state) @ CC.reshape(d_obs, -1).T).reshape(
+        *cov_z.shape[:-2], d_obs
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -740,22 +745,19 @@ class Gaussian(eqx.Module, strict=True):
         Ct_Rinv = C.T * r_inv[None, :]  # (m, d)
         K = Ct_Rinv @ C  # (m, m) = C^T R^-1 C
 
-        # Per-(batch,time): Sigma_z^-1 via a single damped Cholesky factor,
-        # matching MVN.moment_to_natural covariance damping.
+        # Per-(batch,time): whitened Woodbury form I + L_z^T K L_z avoids
+        # inverting Sigma_z + eps * I and cancels log|Sigma_z| algebraically.
         cov_z_damped = cov_z + _EPS * eye_m
-        L_cov_z = jnp.linalg.cholesky(cov_z_damped)
-        cov_z_inv = cho_solve((L_cov_z, True), eye_m)
-        M = cov_z_inv + K  # (m, m), guaranteed PD (cov_z_inv is PD, K is PSD)
-        L_M = jnp.linalg.cholesky(M)
+        L_z = jnp.linalg.cholesky(cov_z_damped)
+        M_w = eye_m + L_z.T @ K @ L_z
+        M_w = 0.5 * (M_w + M_w.T)
+        L_Mw = jnp.linalg.cholesky(M_w)
 
         v = Ct_Rinv @ delta  # (m,)
-        Minv_v = cho_solve((L_M, True), v)
-        quad = jnp.sum(delta**2 * r_inv) - v @ Minv_v
+        u = solve_triangular(L_Mw, L_z.T @ v, lower=True)
+        quad = jnp.sum(delta**2 * r_inv) - jnp.sum(u**2)
 
-        logdet_R = jnp.sum(jnp.log(r))
-        logdet_cov_z = 2.0 * jnp.sum(jnp.log(jnp.diag(L_cov_z)))
-        logdet_M = 2.0 * jnp.sum(jnp.log(jnp.diag(L_M)))
-        logdet = logdet_R + logdet_cov_z + logdet_M
+        logdet = jnp.sum(jnp.log(r)) + 2.0 * jnp.sum(jnp.log(jnp.diag(L_Mw)))
 
         ll = -0.5 * (d * jnp.log(2.0 * jnp.pi) + logdet + quad)
         return ll
