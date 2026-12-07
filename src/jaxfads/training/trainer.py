@@ -148,8 +148,8 @@ def batch_elbo(
         The XFADS model containing observation model and hyperparameters.
     key : PRNGKeyArray
         Random key for stochastic computations.
-    times : Array, shape (T,)
-        Time indices for the sequences.
+    times : Array, shape (N, T) or (T,)
+        Time indices for the sequences (1D inputs are broadcast across batch).
     posterior_moments : Array, shape (N, T, param_dim)
         Posterior moment parameters for N sequences of length T.
     predicted_moments : Array, shape (N, T, param_dim)
@@ -183,6 +183,7 @@ def batch_elbo(
         )
     )  # (batch, seq)
 
+    times = jnp.broadcast_to(times, observations.shape[:2])
     keys = jr.split(key, observations.shape[:2])
 
     return _elbo(keys, times, posterior_moments, predicted_moments, observations)

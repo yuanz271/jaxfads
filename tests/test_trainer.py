@@ -12,6 +12,7 @@ from jaxfads import XFADS
 from jaxfads.observations import GLM  # noqa: F401 — register GLM subclass
 from jaxfads.training import GaussianObservationMstep, MVNNoiseMstep, batch_loss, train
 from jaxfads.training.msteps import gaussian_observation_stat
+from jaxfads.training.trainer import batch_elbo
 
 
 @pytest.mark.parametrize("kl_warmup_steps", [0, 1, 4, 10])
@@ -534,3 +535,15 @@ def test_gaussian_observation_stat_matches_dense_diag(
     dense_var = jax.vmap(jax.vmap(lambda cov: jnp.diag(C @ cov @ C.T)))(cov_z)
     expected = (y - mean_y) ** 2 + dense_var
     chex.assert_trees_all_close(stat, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_batch_elbo_accepts_1d_times(gaussian_model_conf, gaussian_sample_data):
+    """batch_elbo broadcasts 1D (T,) times to match (N, T) when N != T."""
+    model = XFADS(gaussian_model_conf, jrnd.key(0))
+    t_2d, y, u, c = gaussian_sample_data  # N=32, T=10
+    t_1d = t_2d[0]
+    _, moment, moment_p = model(t_2d, y, u, c, key=jrnd.key(1))
+    elbo_key = jrnd.key(2)
+    elbo_1d = batch_elbo(model, elbo_key, t_1d, moment, moment_p, y, beta=0.8)
+    elbo_2d = batch_elbo(model, elbo_key, t_2d, moment, moment_p, y, beta=0.8)
+    chex.assert_trees_all_close(elbo_1d, elbo_2d, rtol=1e-6, atol=1e-6)

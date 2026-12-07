@@ -10,6 +10,7 @@ from collections.abc import Callable
 from typing import Any, Protocol
 
 import equinox as eqx
+import jax
 from jax import Array
 from jax import numpy as jnp
 from jax import random as jrnd
@@ -23,17 +24,17 @@ from .nn import StationaryLinear, VariantBiasLinear
 _MAX_LOGRATE = 7.0
 
 
-def _quadratic_diag(C: Array, cov_z: Array) -> Array:
+def quadratic_diag(C: Array, cov_z: Array) -> Array:
     """Compute diag(C @ Σ_z @ C.T) without materialising (D_obs, D_obs)."""
-    if cov_z.ndim == 1:
-        return (C**2) @ cov_z
-    d_obs, d_state = C.shape
-    CC = C[:, :, None] * C[:, None, :]
-    if cov_z.ndim == 2:
-        return CC.reshape(d_obs, -1) @ cov_z.reshape(-1)
-    return (cov_z.reshape(-1, d_state * d_state) @ CC.reshape(d_obs, -1).T).reshape(
-        *cov_z.shape[:-2], d_obs
-    )
+    with jax.default_matmul_precision("highest"):
+        if cov_z.ndim == 1:
+            return (C**2) @ cov_z
+        d_obs, d_state = C.shape
+        CC = C[:, :, None] * C[:, None, :]
+        return (
+            cov_z.reshape(*cov_z.shape[:-2], d_state * d_state)
+            @ CC.reshape(d_obs, -1).T
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -478,6 +479,7 @@ __all__ = [
     "Observation",
     "Poisson",
     "make_readout",
+    "quadratic_diag",
     "register_readout_init",
 ]
 
@@ -581,7 +583,7 @@ class Poisson(eqx.Module, strict=True):
         mean_z, cov_z = approx.unpack(moment)
         eta = readout(t, mean_z)
         C = readout.weight
-        cvc = _quadratic_diag(C, cov_z)
+        cvc = quadratic_diag(C, cov_z)
         loglam = eta + 0.5 * cvc
         # loglam = jnp.where(loglam < _MAX_LOGRATE, loglam, jnp.log(loglam))
         loglam = jnp.minimum(loglam, _MAX_LOGRATE)
@@ -742,22 +744,23 @@ class Gaussian(eqx.Module, strict=True):
         r_inv = 1.0 / r  # (d,)
 
         # Hoistable: depends only on C, r (see Notes above).
-        Ct_Rinv = C.T * r_inv[None, :]  # (m, d)
-        K = Ct_Rinv @ C  # (m, m) = C^T R^-1 C
+        with jax.default_matmul_precision("highest"):
+            Ct_Rinv = C.T * r_inv[None, :]  # (m, d)
+            K = Ct_Rinv @ C  # (m, m) = C^T R^-1 C
 
-        # Per-(batch,time): whitened Woodbury form I + L_z^T K L_z avoids
-        # inverting Sigma_z + eps * I and cancels log|Sigma_z| algebraically.
-        cov_z_damped = cov_z + _EPS * eye_m
-        L_z = jnp.linalg.cholesky(cov_z_damped)
-        M_w = eye_m + L_z.T @ K @ L_z
-        M_w = 0.5 * (M_w + M_w.T)
-        L_Mw = jnp.linalg.cholesky(M_w)
+            # Per-(batch,time): whitened Woodbury form I + L_z^T K L_z avoids
+            # inverting Sigma_z + eps * I and cancels log|Sigma_z| algebraically.
+            cov_z_damped = cov_z + _EPS * eye_m
+            L_z = jnp.linalg.cholesky(cov_z_damped)
+            M_w = eye_m + L_z.T @ K @ L_z
+            M_w = 0.5 * (M_w + M_w.T)
+            L_Mw = jnp.linalg.cholesky(M_w)
 
-        v = Ct_Rinv @ delta  # (m,)
-        u = solve_triangular(L_Mw, L_z.T @ v, lower=True)
-        quad = jnp.sum(delta**2 * r_inv) - jnp.sum(u**2)
+            v = Ct_Rinv @ delta  # (m,)
+            u = solve_triangular(L_Mw, L_z.T @ v, lower=True)
+            quad = jnp.sum(delta**2 * r_inv) - jnp.sum(u**2)
 
-        logdet = jnp.sum(jnp.log(r)) + 2.0 * jnp.sum(jnp.log(jnp.diag(L_Mw)))
+            logdet = jnp.sum(jnp.log(r)) + 2.0 * jnp.sum(jnp.log(jnp.diag(L_Mw)))
 
-        ll = -0.5 * (d * jnp.log(2.0 * jnp.pi) + logdet + quad)
+            ll = -0.5 * (d * jnp.log(2.0 * jnp.pi) + logdet + quad)
         return ll

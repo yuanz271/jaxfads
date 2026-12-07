@@ -6,7 +6,7 @@ from jax import random as jrnd
 from omegaconf import OmegaConf
 
 from jaxfads.distributions import MVN
-from jaxfads.observations import GLM, _quadratic_diag
+from jaxfads.observations import GLM, quadratic_diag
 
 
 def _poisson_conf(state_dim: int, observation_dim: int, *, n_steps: int = 0):
@@ -139,21 +139,21 @@ def test_quadratic_diag_matches_dense_diag():
     factor = jrnd.normal(jrnd.fold_in(key, 1), (4, 4))
     cov_full = factor @ factor.T + 1e-2 * jnp.eye(4)
     chex.assert_trees_all_close(
-        _quadratic_diag(C, cov_full),
+        quadratic_diag(C, cov_full),
         jnp.diag(C @ cov_full @ C.T),
         rtol=1e-5,
         atol=1e-5,
     )
     diag_var = jnp.array([0.2, 0.5, 1.1, 0.7])
     chex.assert_trees_all_close(
-        _quadratic_diag(C, diag_var),
+        quadratic_diag(C, diag_var),
         jnp.diag(C @ jnp.diag(diag_var) @ C.T),
         rtol=1e-5,
         atol=1e-5,
     )
     cov_batched = jnp.stack([cov_full, 2.0 * cov_full], axis=0)
     chex.assert_trees_all_close(
-        _quadratic_diag(C, cov_batched),
+        quadratic_diag(C, cov_batched),
         jnp.stack(
             [jnp.diag(C @ cov_full @ C.T), jnp.diag(C @ (2.0 * cov_full) @ C.T)],
             axis=0,
