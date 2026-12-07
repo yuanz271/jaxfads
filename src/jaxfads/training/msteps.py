@@ -34,9 +34,12 @@ def gaussian_observation_stat(t, y, moment, approx, readout):
     mean_z, cov_z = unpack(moment)
     mean_y = jax.vmap(jax.vmap(readout))(t, mean_z)
     residual_sq = (y - mean_y) ** 2
-    propagated_var = jnp.einsum(
-        "dj,...jk,dk->...d", readout.weight, cov_z, readout.weight
-    )
+    C = readout.weight
+    CC = C[:, :, None] * C[:, None, :]
+    d_obs, d_state = C.shape
+    propagated_var = (
+        cov_z.reshape(-1, d_state * d_state) @ CC.reshape(d_obs, -1).T
+    ).reshape(*cov_z.shape[:-2], d_obs)
     return residual_sq + propagated_var
 
 

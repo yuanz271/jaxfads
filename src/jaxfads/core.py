@@ -271,11 +271,11 @@ def _site_filter(
         moment_p_t = _average_predictive_moment(zs, weights, noise, approx)
         nature_p_t = approx.moment_to_natural(moment_p_t)
         nature_t = nature_p_t + site_t
-        return (key, nature_t), (moment_p_t, nature_p_t, nature_t)
+        return (key, nature_t), (moment_p_t, nature_t)
 
     key, ky = jrnd.split(key)
     scan_body = eqx.filter_checkpoint(ff)
-    _, (moment_p, _, nature_f) = scan(
+    _, (moment_p, nature_f) = scan(
         scan_body,
         init=(ky, nature_f_1),
         xs=(site_natural[1:], u[:-1], c[:-1]),  # t = 2 ... T+1

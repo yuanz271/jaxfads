@@ -6,7 +6,7 @@ from jax import random as jrnd
 from omegaconf import OmegaConf
 
 from jaxfads.distributions import MVN
-from jaxfads.observations import GLM
+from jaxfads.observations import GLM, _quadratic_diag
 
 
 def _poisson_conf(state_dim: int, observation_dim: int, *, n_steps: int = 0):
@@ -131,3 +131,52 @@ def test_set_readout_stationary_smoke():
     updated = observation.set_readout(weight=weight, bias=bias)
     chex.assert_trees_all_close(updated.readout.weight, weight)
     chex.assert_trees_all_close(updated.readout.layer.bias, bias)
+
+
+def test_quadratic_diag_matches_dense_diag():
+    key = jrnd.key(5)
+    C = jrnd.normal(key, (7, 4))
+    factor = jrnd.normal(jrnd.fold_in(key, 1), (4, 4))
+    cov_full = factor @ factor.T + 1e-2 * jnp.eye(4)
+    chex.assert_trees_all_close(
+        _quadratic_diag(C, cov_full),
+        jnp.diag(C @ cov_full @ C.T),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    diag_var = jnp.array([0.2, 0.5, 1.1, 0.7])
+    chex.assert_trees_all_close(
+        _quadratic_diag(C, diag_var),
+        jnp.diag(C @ jnp.diag(diag_var) @ C.T),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
+def test_gaussian_eloglik_matches_dense_mvn():
+    key = jrnd.key(7)
+    state_dim, observation_dim = 4, 6
+    conf = _gaussian_conf(state_dim, observation_dim)
+    observation = GLM(conf, key)
+    approx = MVN(dim=state_dim, rank=state_dim)
+    mean_z = jrnd.normal(jrnd.key(8), (state_dim,))
+    factor = jrnd.normal(jrnd.key(9), (state_dim, state_dim))
+    cov_z = factor @ factor.T + 0.1 * jnp.eye(state_dim)
+    moment = approx.pack(mean_z, cov_z)
+    y = jrnd.normal(jrnd.key(10), (observation_dim,))
+
+    ll = observation.eloglik(key, jnp.array(0), moment, y, approx, mc_size=1)
+
+    mean_y = observation.readout(jnp.array(0), mean_z)
+    C = observation.readout.weight
+    r = observation.likelihood.cov()
+    sigma_y = jnp.diag(r) + C @ cov_z @ C.T
+    delta = y - mean_y
+    sign, logdet = jnp.linalg.slogdet(sigma_y)
+    assert sign > 0
+    expected = -0.5 * (
+        observation_dim * jnp.log(2.0 * jnp.pi)
+        + logdet
+        + delta @ jnp.linalg.solve(sigma_y, delta)
+    )
+    chex.assert_trees_all_close(ll, expected, rtol=1e-5, atol=1e-5)
