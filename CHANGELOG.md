@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.11.2
+
+* Simplified `Gaussian.eloglik` using the whitened Woodbury form
+  (`I + L_z^T K L_z`) and unified `quadratic_diag` (shared between
+  `Poisson.eloglik` and `GaussianObservationMstep`) under
+  `jax.default_matmul_precision("highest")` to avoid TF32 precision loss on
+  CUDA GPUs.
+* Restored unchunked `jax.vmap` in `batch_elbo` (eliminating `lax.map`
+  compilation and sharding overhead) while broadcasting 1D `(T,)` `times`
+  inputs across the batch dimension, and removed the unused
+  `if model_transformations:` branch in `train_step`.
+
 ## 0.11.1
 
 * Reduced GPU/XLA memory usage during training by contracting
