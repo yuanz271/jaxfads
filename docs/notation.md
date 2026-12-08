@@ -27,8 +27,9 @@ literature. To avoid confusion with the expectation of a random variable (e.g.
 
 | Symbol | Meaning |
 |--------|---------|
-| `z_t` | Latent state at time `t` |
-| `y_t` | Observation at time `t` |
+| `z_t` | Markov state at time `t` (`state_dim`) |
+| `f_t` | Latent vector at time `t` (`latent_dim`, mapped from `z_t` via `state_to_latent`; `f_t = z_t` by default) |
+| `y_t` | Observation at time `t` (`observation_dim`) |
 | `u_t` | Input/control at time `t` |
 | `c_t` | Covariates/context at time `t` |
 | `T(z)` | Sufficient statistics of the exponential family |

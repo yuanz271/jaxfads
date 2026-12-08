@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+* Added `HidaMatern` (`jaxfads.dynamics.HidaMatern`), a fixed discrete-time
+  Hida–Matérn GP-LDS prior (`order in {0, 1, 2}`, compact `order + 1` real
+  blocks when `omega == 0`, `2 * (order + 1)` real-embedded blocks when
+  `omega != 0`) with coupled correlation-scaled `(Q0, Qf)` initialization and
+  automatic model-owned freezing (`dynamics.Af`, `noise`,
+  `unconstrained_prior_natural`).
+* Separated **state space** (`state_dim`), **latent space** (`latent_dim`),
+  and **observation space** (`observation_dim`): `Dynamics` exposes optional
+  default hooks (`fixed_prior`, `latent_dim`, `state_to_latent`,
+  `init_prior_and_noise`, `validate_integrator`, `frozen_paths`), `XFADS`
+  exposes `latent_moments(moment)` / `eloglik(...)` / `frozen_paths()`, and
+  `GLM` / `Gaussian` / `Poisson` expose `eloglik_moments(t, mean, cov, y)`.
+* `integrators.Identity` now acts as a pure pass-through integrator (ignoring
+  `dyn_conf.dt`), and `train()` fails fast when a transform's `frozen_paths`
+  conflicts with `model.frozen_paths()`.
+* **Breaking (direct component callers):** `GLM`, `make_readout`, and
+  `_fa_init` now read `conf.latent_dim` (injected by `XFADS.__init__`), and
+  `gaussian_observation_stat` takes `(t, y, mean, cov, readout)`.
+
 ## 0.11.2
 
 * Simplified `Gaussian.eloglik` using the whitened Woodbury form

@@ -92,7 +92,8 @@ natural_params, moment_params, predictions = trained(
 | `mode` | `causal` | Need Eq. 29-style causal recursion with smoothing reconstruction. |
 | `mode` | `nofilt` | Posterior set by custom encoder (e.g. pretrained DR); no filtering recursion. |
 | `dynamics` | `Identity` | Need a null/random-walk dynamics prior `z_{t+1}=z_t+noise`. |
-| `integrator` | `Identity` | Discrete-time map already returns `z_{t+1}`. |
+| `dynamics` | `HidaMatern` | Need a fixed linear-Gaussian Hida–Matérn GP-LDS prior (`integrator: Identity`). |
+| `integrator` | `Identity` | Discrete-time or self-discretizing dynamics already returning `z_{t+1}`. |
 | `integrator` | `Euler` | Continuous-time map, faster/rougher integration. |
 | `integrator` | `RK4` | Continuous-time map, better local accuracy than Euler. |
 | `approx` | `MVN` | Gaussian approximation. Use `approx_kwargs={"rank": r}` for low-rank. |

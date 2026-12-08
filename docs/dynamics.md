@@ -49,7 +49,35 @@ class MyDynamics(Dynamics):
 - `Identity`: pass-through dynamics map `z_{t+1} = z_t`
 - `OU`: mean-reverting drift map `dz/dt = -theta * z`
 - `Functional`: wraps a non-trainable callable
-- `HidaMatern`: fixed discrete-time Hida–Matérn GP-LDS prior with internal selection layer
+- `HidaMatern`: fixed discrete-time Hida–Matérn GP-LDS prior with state-to-latent selection
+
+### `Functional`
+
+`Functional` only accepts:
+- plain Python functions (including lambdas bound to module-level names)
+- bound methods
+- `functools.partial` of the above
+
+It intentionally rejects arbitrary callable objects.
+Set callable import path under `dyn_conf.fn_path` (`module:function`) and
+optional kwargs under `dyn_conf.fn_kwargs`.
+When running an example/script directly, use `__main__:symbol_name` for
+`fn_path` (for example `__main__:vdp_dynamics`).
+
+Example:
+
+```yaml
+dynamics: Functional
+integrator: Identity
+# Optional Q initialization/update: add a mvn_noise entry to
+# trainer_conf.model_transformations.
+
+dyn_conf:
+  fn_path: my_pkg.my_maps:my_transition
+  fn_kwargs: {gain: 1.0}
+  input_dim: 0
+  context_dim: 0
+```
 
 ### `HidaMatern` (Fixed GP-LDS Prior)
 
@@ -128,32 +156,6 @@ XFADS separates three conceptual spaces:
   free-form `(prior, noise)` initialization.
 - `validate_integrator(integrator) -> None`: fail-fast integrator compatibility check.
 - `frozen_paths() -> list[str]`: receiver-relative leaf paths that remain frozen.
-
-`Functional` only accepts:
-- plain Python functions (including lambdas bound to module-level names)
-- bound methods
-- `functools.partial` of the above
-
-It intentionally rejects arbitrary callable objects.
-Set callable import path under `dyn_conf.fn_path` (`module:function`) and
-optional kwargs under `dyn_conf.fn_kwargs`.
-When running an example/script directly, use `__main__:symbol_name` for
-`fn_path` (for example `__main__:vdp_dynamics`).
-
-Example:
-
-```yaml
-dynamics: Functional
-integrator: Identity
-# Optional Q initialization/update: add a mvn_noise entry to
-# trainer_conf.model_transformations.
-
-dyn_conf:
-  fn_path: my_pkg.my_maps:my_transition
-  fn_kwargs: {gain: 1.0}
-  input_dim: 0
-  context_dim: 0
-```
 
 ## Configuration Example (Continuous)
 

@@ -408,7 +408,7 @@ class GLM(Observation):
         Parameters
         ----------
         weight : Array or None, optional
-            Weight matrix of shape (observation_dim, state_dim).
+            Weight matrix of shape (observation_dim, latent_dim).
             If ``None``, the weight is left unchanged.
         bias : Array or None, optional
             Bias vector of shape (observation_dim,) for
@@ -738,15 +738,15 @@ class Gaussian(eqx.Module, strict=True):
         Uses the matrix determinant lemma and Woodbury identity to avoid ever
         forming the dense ``(observation_dim, observation_dim)`` covariance
         matrix ``Sigma_y = R + C @ Cov(z) @ C.T``. This matters when
-        ``observation_dim >> state_dim`` (e.g. a linear readout onto raw,
+        ``observation_dim >> latent_dim`` (e.g. a linear readout onto raw,
         high-dimensional observations): the naive dense form costs
         ``O(observation_dim**2)`` memory and ``O(observation_dim**3)`` time
         (a Cholesky factorization) per time step per trial in a batch; the
-        Woodbury form below costs ``O(observation_dim * state_dim)`` memory
-        and ``O(observation_dim * state_dim**2 + state_dim**3)`` time
+        Woodbury form below costs ``O(observation_dim * latent_dim)`` memory
+        and ``O(observation_dim * latent_dim**2 + latent_dim**3)`` time
         instead.
 
-        The one ``O(observation_dim * state_dim**2)`` contraction
+        The one ``O(observation_dim * latent_dim**2)`` contraction
         (``C.T @ diag(1/r) @ C``) depends only on the (trainable) readout
         weight ``C`` and observation noise ``r`` -- not on ``moment``, ``t``,
         or the batch/time index -- so under ``jax.vmap`` over batch and time
