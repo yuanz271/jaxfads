@@ -222,6 +222,14 @@ class XFADS(ConfModule):
         key, ky = jrnd.split(key)
         observation_model_cls = Observation.get_subclass(obs_conf.model)
         self.observation = observation_model_cls(obs_conf, key=ky)
+        if type(self.dynamics).state_to_latent is not Dynamics.state_to_latent and not (
+            hasattr(self.observation, "eloglik_moments")
+        ):
+            raise NotImplementedError(
+                f"{type(self.dynamics).__name__} defines state_to_latent, which "
+                f"requires {type(self.observation).__name__} to implement "
+                "eloglik_moments(t, mean, cov, y)."
+            )
 
         # Encoders are approx-agnostic; inject representation-level sizes.
         free_size = int(self.approx.free_size())

@@ -14,6 +14,7 @@ from omegaconf import OmegaConf
 
 import jaxfads.observations  # noqa: F401 — register GLM subclass
 from jaxfads import XFADS
+from jaxfads.base import Observation
 from jaxfads.dynamics import HidaMatern
 from jaxfads.training import GaussianObservationMstep, batch_loss, train
 from jaxfads.training.trainer import batch_elbo
@@ -218,6 +219,25 @@ def test_hida_matern_validation_and_rank_modes():
             _model_conf(kernels=[], state_dim=0, readout_init=None),
             jr.key(0),
         )
+
+    # Custom Observation lacking eloglik_moments fails fast even when L == K
+    class _MomentlessObs(Observation):
+        def __init__(self, conf, key):
+            del key
+            self.conf = conf
+
+        def eloglik(self, key, t, moment, y, approx, mc_size):
+            del key, t, moment, y, approx, mc_size
+            return jnp.asarray(0.0)
+
+        def initialize(self, t, y, u, c):
+            del t, y, u, c
+            return self
+
+    conf_custom = _model_conf(kernels=kernels_diag, readout_init=None)
+    conf_custom.obs_conf = OmegaConf.create({"model": "_MomentlessObs"})
+    with pytest.raises(NotImplementedError, match="eloglik_moments"):
+        XFADS(conf_custom, jr.key(0))
 
 
 @pytest.mark.parametrize("likelihood", ["Gaussian", "Poisson"])

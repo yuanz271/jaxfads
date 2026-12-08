@@ -288,6 +288,19 @@ class Likelihood(Protocol):
         """
         ...
 
+    def eloglik_moments(
+        self,
+        t: Array,
+        mean: Array,
+        cov: Array,
+        y: Array,
+        readout: Callable[..., Array],
+    ) -> Array:
+        """
+        Compute expected log-likelihood from latent-space ``(mean, cov)``.
+        """
+        ...
+
 
 class GLM(Observation):
     """GLM observation model composed of a likelihood and readout.
