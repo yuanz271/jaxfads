@@ -2,27 +2,29 @@
 
 ## Unreleased
 
+## 0.12.0
+
+* **Breaking (direct component callers):** `GLM`, `make_readout`, and
+  `_fa_init` now read `conf.latent_dim` (injected by `XFADS.__init__`), and
+  `gaussian_observation_stat` takes `(t, y, mean, cov, readout)`. (#21)
 * Added `HidaMatern` (`jaxfads.dynamics.HidaMatern`), a fixed discrete-time
   Hida–Matérn GP-LDS prior (`order in {0, 1, 2}`, compact `order + 1` real
   blocks when `omega == 0`, `2 * (order + 1)` real-embedded blocks when
   `omega != 0`) with coupled correlation-scaled `(Q0, Qf)` initialization and
   automatic model-owned freezing (`dynamics.Af`, `noise`,
-  `unconstrained_prior_natural`).
+  `unconstrained_prior_natural`). (#21)
 * Separated **state space** (`state_dim`), **latent space** (`latent_dim`),
   and **observation space** (`observation_dim`): `Dynamics` exposes optional
   default hooks (`fixed_prior`, `latent_dim`, `state_to_latent`,
   `init_prior_and_noise`, `validate_integrator`, `frozen_paths`), `XFADS`
   exposes `latent_moments(moment)` / `eloglik(...)` / `frozen_paths()`, and
-  `GLM` / `Gaussian` / `Poisson` expose `eloglik_moments(t, mean, cov, y)`.
+  `GLM` / `Gaussian` / `Poisson` expose `eloglik_moments(t, mean, cov, y)`. (#21)
 * `integrators.Identity` now acts as a pure pass-through integrator (ignoring
   `dyn_conf.dt`), and `train()` fails fast when a transform's `frozen_paths`
-  conflicts with `model.frozen_paths()`.
+  conflicts with `model.frozen_paths()`. (#21)
 * Fixed Poisson Factor Analysis readout initialization (`Poisson.link_weight`
   in `GLM.initialize`) to convert count-space loadings into log-rate space
-  (`weight / max(rate, _EPS)`) rather than keeping `C` in count units.
-* **Breaking (direct component callers):** `GLM`, `make_readout`, and
-  `_fa_init` now read `conf.latent_dim` (injected by `XFADS.__init__`), and
-  `gaussian_observation_stat` takes `(t, y, mean, cov, readout)`.
+  (`weight / max(rate, _EPS)`) rather than keeping `C` in count units. (#21)
 
 ## 0.11.2
 
