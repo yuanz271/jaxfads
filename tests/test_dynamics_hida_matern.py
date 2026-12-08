@@ -6,8 +6,10 @@ from math import factorial
 
 import chex
 import equinox as eqx
+import jax
 import numpy as np
 import pytest
+from conftest import active_ulp
 from jax import numpy as jnp
 from jax import random as jr
 from omegaconf import OmegaConf
@@ -15,6 +17,7 @@ from omegaconf import OmegaConf
 import jaxfads.observations  # noqa: F401 — register GLM subclass
 from jaxfads import XFADS
 from jaxfads.base import Observation
+from jaxfads.constraints import _EPS
 from jaxfads.dynamics import HidaMatern
 from jaxfads.training import GaussianObservationMstep, batch_loss, train
 from jaxfads.training.trainer import batch_elbo
@@ -114,12 +117,13 @@ def test_hida_matern_lyapunov_and_autocovariance_identity(order, omega, sigma):
     Q0, Qf = dyn.prior_and_noise_cov()
     Af_np, Q0_np, Qf_np = np.asarray(dyn.Af), np.asarray(Q0), np.asarray(Qf)
 
+    ulp = active_ulp()
     # Unit-diagonal correlation-scaled Q0 (independent of sigma) and Lyapunov identity
     np.testing.assert_allclose(
-        np.diag(Q0_np), np.ones(expected_dim), rtol=1e-6, atol=1e-6
+        np.diag(Q0_np), np.ones(expected_dim), rtol=0.0, atol=10 * ulp
     )
     np.testing.assert_allclose(
-        Af_np @ Q0_np @ Af_np.T + Qf_np, Q0_np, rtol=1e-5, atol=1e-5
+        Af_np @ Q0_np @ Af_np.T + Qf_np, Q0_np, rtol=0.0, atol=10 * ulp
     )
 
     # Multi-step GP autocovariance M Af^n Q0 M^T == hm(n * dt)
@@ -130,7 +134,7 @@ def test_hida_matern_lyapunov_and_autocovariance_identity(order, omega, sigma):
         expected = _analytic_hm(
             lag_steps * dt, sigma=sigma, rho=rho, omega=omega, order=order
         )
-        np.testing.assert_allclose(acov, expected, rtol=1e-5, atol=1e-5 * sigma**2)
+        np.testing.assert_allclose(acov, expected, rtol=0.0, atol=10 * ulp * sigma**2)
 
 
 @pytest.mark.parametrize("order", [0, 1, 2])
@@ -148,8 +152,9 @@ def test_xfads_hida_matern_mvn_roundtrip(order, omega, dt):
     _, Q0_rec = approx.unpack(approx.natural_to_moment(model.prior_natural()))
 
     chex.assert_tree_all_finite((Qf_rec, Q0_rec))
-    chex.assert_trees_all_close(Qf_rec, Qf_true, rtol=1e-4, atol=1e-5)
-    chex.assert_trees_all_close(Q0_rec, Q0_true, rtol=1e-4, atol=1e-5)
+    # MVN free/canon/moment/natural conversions inject _EPS diagonal damping.
+    chex.assert_trees_all_close(Qf_rec, Qf_true, rtol=0.0, atol=50 * _EPS)
+    chex.assert_trees_all_close(Q0_rec, Q0_true, rtol=0.0, atol=16 * _EPS)
 
 
 def test_hida_matern_validation_and_rank_modes():
@@ -258,7 +263,7 @@ def test_hida_matern_projection_matches_padded_readout(likelihood):
     t = jnp.broadcast_to(jnp.arange(n_steps), (n_trials, n_steps))
     if likelihood == "Poisson":
         y = jr.poisson(jr.key(1), jnp.ones((n_trials, n_steps, obs_dim))).astype(
-            jnp.float32
+            jnp.result_type(1.0)
         )
     else:
         y = jr.normal(jr.key(1), (n_trials, n_steps, obs_dim))
@@ -291,42 +296,41 @@ def test_hida_matern_projection_matches_padded_readout(likelihood):
             "readout_init": None,
         },
     })
-    C_k = model_hm.observation.readout.weight
-    b_k = model_hm.observation.readout.layer.bias
-    M = jnp.asarray(_selection_matrix(model_hm.dynamics), dtype=C_k.dtype)
-    model_pad = XFADS(conf_pad, jr.key(0))
-    obs_pad = model_pad.observation.set_readout(weight=C_k @ M, bias=b_k)
-    model_pad = eqx.tree_at(lambda m: m.observation, model_pad, obs_pad)
+    # Evaluate under full IEEE matmul precision so Ampere+ GPU TF32 does not
+    # obscure exact equivalence between C @ (M @ z) and (C @ M) @ z.
+    ulp = active_ulp()
+    with jax.default_matmul_precision("highest"):
+        C_k = model_hm.observation.readout.weight
+        b_k = model_hm.observation.readout.layer.bias
+        M = jnp.asarray(_selection_matrix(model_hm.dynamics), dtype=C_k.dtype)
+        model_pad = XFADS(conf_pad, jr.key(0))
+        obs_pad = model_pad.observation.set_readout(weight=C_k @ M, bias=b_k)
+        model_pad = eqx.tree_at(lambda m: m.observation, model_pad, obs_pad)
 
-    # Compare batch_elbo on identical L-space posterior/predictive moments
-    _, moment, moment_p = model_hm(t, y, u, c, key=jr.key(2))
-    mean_f, cov_f = model_hm.latent_moments(moment)
-    assert mean_f.shape == (n_trials, n_steps, 2)
-    assert cov_f.shape == (n_trials, n_steps, 2, 2)
+        _, moment, moment_p = model_hm(t, y, u, c, key=jr.key(2))
+        mean_f, cov_f = model_hm.latent_moments(moment)
+        assert mean_f.shape == (n_trials, n_steps, 2)
+        assert cov_f.shape == (n_trials, n_steps, 2, 2)
 
-    elbo_key = jr.key(3)
-    elbo_hm = batch_elbo(model_hm, elbo_key, t, moment, moment_p, y, beta=0.7)
-    elbo_pad = batch_elbo(model_pad, elbo_key, t, moment, moment_p, y, beta=0.7)
-    # In Gaussian.eloglik_moments, cov_damped adds _EPS=1e-6 in K-space vs L-space;
-    # on Ampere+ GPU, linear readout matmuls use TF32 (~3e-5).
-    if elbo_hm.dtype == jnp.float64:
-        tol = 1e-12 if likelihood == "Poisson" else 1e-5
-    else:
-        tol = 1e-4
-    chex.assert_trees_all_close(elbo_hm, elbo_pad, rtol=tol, atol=tol)
+        elbo_key = jr.key(3)
+        elbo_hm = batch_elbo(model_hm, elbo_key, t, moment, moment_p, y, beta=0.7)
+        elbo_pad = batch_elbo(model_pad, elbo_key, t, moment, moment_p, y, beta=0.7)
+        # Poisson is algebraically exact (pure ULP rounding); Gaussian differs by
+        # _EPS covariance damping applied in K-space vs L-space.
+        elbo_atol = 32 * _EPS if likelihood == "Gaussian" else 16 * ulp
+        chex.assert_trees_all_close(elbo_hm, elbo_pad, rtol=0.0, atol=elbo_atol)
 
-    # Also verify GaussianObservationMstep parity against padded readout
-    if likelihood == "Gaussian":
-        forward = (None, moment, moment_p)
-        mstep = GaussianObservationMstep(update_rate=1.0)
-        upd_hm = mstep(model_hm, (t, y, u, c), forward, key=jr.key(4))
-        upd_pad = mstep(model_pad, (t, y, u, c), forward, key=jr.key(4))
-        chex.assert_trees_all_close(
-            upd_hm.observation.likelihood.cov(),
-            upd_pad.observation.likelihood.cov(),
-            rtol=tol,
-            atol=tol,
-        )
+        if likelihood == "Gaussian":
+            forward = (None, moment, moment_p)
+            mstep = GaussianObservationMstep(update_rate=1.0)
+            upd_hm = mstep(model_hm, (t, y, u, c), forward, key=jr.key(4))
+            upd_pad = mstep(model_pad, (t, y, u, c), forward, key=jr.key(4))
+            chex.assert_trees_all_close(
+                upd_hm.observation.likelihood.cov(),
+                upd_pad.observation.likelihood.cov(),
+                rtol=0.0,
+                atol=10 * ulp,
+            )
 
 
 def test_hida_matern_trainer_conflict_and_automatic_freezing():
@@ -415,10 +419,10 @@ def test_hida_matern_save_load_roundtrip(tmp_path):
 
     out_orig = trained(*data, key=jr.key(5))
     out_loaded = loaded(*data, key=jr.key(5))
-    chex.assert_trees_all_close(out_loaded, out_orig, rtol=1e-6, atol=1e-6)
+    chex.assert_trees_all_close(out_loaded, out_orig, rtol=0.0, atol=0.0)
     chex.assert_trees_all_close(
         batch_loss(loaded, data, jr.key(6)),
         batch_loss(trained, data, jr.key(6)),
-        rtol=1e-6,
-        atol=1e-6,
+        rtol=0.0,
+        atol=0.0,
     )
