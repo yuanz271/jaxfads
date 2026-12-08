@@ -98,32 +98,32 @@ trainer_conf:
 
 Because `XFADS.__call__` returns posterior moments in the $L$-dimensional
 Markov state space, extract the $K$-dimensional GP latent posterior `(mean_f, cov_f)`
-via the dynamics selection layer:
+directly via `model.latent_moments`:
 
 ```python
-import jax
-
 _, moment, _ = model(t, y, u, c, key=key)
-obs_approx = model.dynamics.obs_approx(model.approx)
-obs_moment = jax.vmap(
-    jax.vmap(lambda m: model.dynamics.project_moment(m, model.approx))
-)(moment)
-mean_f, cov_f = jax.vmap(jax.vmap(obs_approx.unpack))(obs_moment)
+mean_f, cov_f = model.latent_moments(moment)
 ```
 
-For numerical conditioning under `MVN`'s `_EPS = 1e-6` floor, keep `sigma` near
-$O(1)$ and let the observation readout absorb observation-space gains.
+## State, Latent, and Observation Spaces
 
-## Optional `Dynamics` Hooks
+XFADS separates three conceptual spaces:
 
-`Dynamics` defines optional default methods (no-ops / identity by default) for
-self-contained state-space priors:
+- **State space (`state_dim = L`)**: Markovian hidden state $z_t$ evolved by
+  `Dynamics` + `Integrator`, filtered by `_site_filter`, and scored by ELBO KL.
+- **Latent space (`latent_dim = K`)**: interpretable factors $f_t = T(z_t)$
+  produced by `Dynamics.state_to_latent` (identity by default: `latent_dim == state_dim`).
+- **Observation space (`observation_dim = N`)**: measurements $y_t \mid f_t$
+  read out from latent space by `Observation`.
 
-- `obs_dim() -> int | None`: observed latent dimension `K` exposed to the
-  observation model (`None` uses `state_dim`).
-- `obs_approx(approx) -> Approx`: `Approx` matching the projected latent space.
-- `project_moment(moment, approx) -> Array`: maps state-space moments `q(z_t)`
-  to observation-facing moments `q(M z_t)` while ELBO KL stays in full state space.
+`Dynamics` provides optional default hooks (identity / no-ops by default):
+
+- `fixed_prior: ClassVar[bool] = False`: marks `noise` and
+  `unconstrained_prior_natural` as model-owned fixed leaves.
+- `latent_dim() -> int`: dimensionality $K$ exposed to the observation model
+  (defaults to `state_dim`).
+- `state_to_latent(mean, cov) -> tuple[Array, Array]`: maps Gaussian state
+  moments `(mean_z, cov_z)` into latent space `(mean_f, cov_f)` (identity by default).
 - `init_prior_and_noise(approx) -> tuple[Array, Array] | None`: coupled
   free-form `(prior, noise)` initialization.
 - `validate_integrator(integrator) -> None`: fail-fast integrator compatibility check.

@@ -171,24 +171,11 @@ def batch_elbo(
     sequence (T) dimensions, generating appropriate random keys for
     each computation.
     """
-    dynamics = getattr(model, "dynamics", None)
-    if dynamics is not None:
-        obs_approx = dynamics.obs_approx(model.approx)
-
-        def eloglik(k, t_i, moment, y_i, approx, mc_size):
-            obs_moment = dynamics.project_moment(moment, approx)
-            return model.observation.eloglik(
-                k, t_i, obs_moment, y_i, obs_approx, mc_size
-            )
-
-    else:
-        eloglik = model.observation.eloglik
-
     _elbo = jax.vmap(
         jax.vmap(
             partial(
                 vi.elbo,
-                eloglik=eloglik,
+                eloglik=model.eloglik,
                 approx=model.approx,
                 mc_size=model.conf.mc_size,
                 beta=beta,
@@ -689,8 +676,7 @@ def train(
     )
     model_transformations = configured_transforms + tuple(model_transformations)
 
-    model_frozen_fn = getattr(model, "frozen_paths", None)
-    model_frozen_paths = list(model_frozen_fn()) if model_frozen_fn is not None else []
+    model_frozen_paths = list(model.frozen_paths())
     model_frozen_set = set(model_frozen_paths)
     for transform in model_transformations:
         overlap = model_frozen_set & set(transform.frozen_paths(model))

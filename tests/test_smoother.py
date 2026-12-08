@@ -145,6 +145,7 @@ def test_top_level_dims_override_subconfig_dims():
                     model="GLM",
                     observation_dim=999,
                     state_dim=999,
+                    latent_dim=999,
                     emission_noise=1.0,
                     norm_readout=False,
                     dropout=0.0,
@@ -160,6 +161,7 @@ def test_top_level_dims_override_subconfig_dims():
     assert int(model.dynamics.conf.state_dim) == z_size
     assert int(model.dynamics.conf.observation_dim) == y_size
     assert int(model.observation.conf.state_dim) == z_size
+    assert int(model.observation.conf.latent_dim) == z_size
     assert int(model.observation.conf.observation_dim) == y_size
 
     # Readout weights should use (obs_dim, state_dim) from the top-level config.

@@ -9,11 +9,11 @@ from jaxfads.distributions import MVN
 from jaxfads.observations import GLM, quadratic_diag
 
 
-def _poisson_conf(state_dim: int, observation_dim: int, *, n_steps: int = 0):
+def _poisson_conf(latent_dim: int, observation_dim: int, *, n_steps: int = 0):
     return OmegaConf.create(
         dict(
             model="GLM",
-            state_dim=state_dim,
+            latent_dim=latent_dim,
             observation_dim=observation_dim,
             n_steps=n_steps,
             norm_readout=False,
@@ -24,11 +24,11 @@ def _poisson_conf(state_dim: int, observation_dim: int, *, n_steps: int = 0):
     )
 
 
-def _gaussian_conf(state_dim: int, observation_dim: int, *, n_steps: int = 0):
+def _gaussian_conf(latent_dim: int, observation_dim: int, *, n_steps: int = 0):
     return OmegaConf.create(
         dict(
             model="GLM",
-            state_dim=state_dim,
+            latent_dim=latent_dim,
             observation_dim=observation_dim,
             cov=[1.0] * observation_dim,
             n_steps=n_steps,

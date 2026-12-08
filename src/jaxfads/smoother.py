@@ -132,7 +132,6 @@ class XFADS(ConfModule):
     unconstrained_prior_natural: Any
     approx: Approx = eqx.field(static=True)
     noise: Array
-    _fixed_prior: bool = eqx.field(static=True)
 
     def __init__(
         self, conf, key=None
@@ -201,7 +200,6 @@ class XFADS(ConfModule):
         self.approx = approx
 
         prior_noise = self.dynamics.init_prior_and_noise(approx)
-        self._fixed_prior = prior_noise is not None
         if prior_noise is not None:
             prior_free, noise_free = prior_noise
         else:
@@ -209,13 +207,11 @@ class XFADS(ConfModule):
             noise_free = approx.free_from_kw(scale=1.0)
         self.noise = noise_free
 
-        obs_state_dim = self.dynamics.obs_dim()
         obs_conf = OmegaConf.merge(
             self.conf.obs_conf,
             {
-                "state_dim": (
-                    self.conf.state_dim if obs_state_dim is None else obs_state_dim
-                ),
+                "state_dim": self.conf.state_dim,
+                "latent_dim": self.dynamics.latent_dim(),
                 "observation_dim": self.conf.observation_dim,
                 # Fail-fast validation for observation models that rely on
                 # Approx-specific helpers.
@@ -260,9 +256,32 @@ class XFADS(ConfModule):
     def frozen_paths(self) -> list[str]:
         """Return root-relative leaf paths owned as fixed by this model."""
         paths = [f"dynamics.{path}" for path in self.dynamics.frozen_paths()]
-        if self._fixed_prior:
+        if self.dynamics.fixed_prior:
             paths.extend(["noise", "unconstrained_prior_natural"])
         return paths
+
+    def latent_moments(self, moment: Array) -> tuple[Array, Array]:
+        """Unpack state-space ``moment`` and transform to latent ``(mean, cov)``."""
+        unpack = self.approx.unpack
+        for _ in range(moment.ndim - 1):
+            unpack = vmap(unpack)
+        mean_z, cov_z = unpack(moment)
+        return self.dynamics.state_to_latent(mean_z, cov_z)
+
+    def eloglik(
+        self,
+        key: Array,
+        t: Array,
+        moment: Array,
+        y: Array,
+        approx: Approx,
+        mc_size: int,
+    ) -> Array:
+        """Evaluate observation expected log-likelihood in latent space."""
+        if hasattr(self.observation, "eloglik_moments"):
+            mean_f, cov_f = self.latent_moments(moment)
+            return self.observation.eloglik_moments(t, mean_f, cov_f, y)
+        return self.observation.eloglik(key, t, moment, y, approx, mc_size)
 
     def transition(self, z: Array, u: Array, c: Array, *, key=None) -> Array:
         """One-step latent transition composed from dynamics and integrator."""

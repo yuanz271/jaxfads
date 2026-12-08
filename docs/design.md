@@ -306,15 +306,21 @@ This coupling is deliberate — it lets each `Observation` subclass
 pick the most efficient evaluation path for its likelihood family
 and the given posterior approximation.
 
-### Dynamics-owned observation projection and prior hooks
+### State, latent, and observation spaces
 
-`Dynamics` provides optional default methods (`obs_dim`, `obs_approx`,
-`project_moment`, `init_prior_and_noise`, `validate_integrator`, and
+XFADS distinguishes three conceptual spaces: Markov **state space**
+(`state_dim = L`, where `Dynamics`, `Approx`, filtering, and ELBO KL operate),
+**latent space** (`latent_dim = K`, transformed from state space via
+`Dynamics.state_to_latent`, identity by default), and **observation space**
+(`observation_dim = N`, read out from latent space by `Observation`).
+
+`Dynamics` exposes optional default hooks (`fixed_prior`, `latent_dim`,
+`state_to_latent`, `init_prior_and_noise`, `validate_integrator`, and
 `frozen_paths`) that default to identity/no-ops. Dynamics with auxiliary Markov
-states (such as `HidaMatern`) use these hooks to project $q(z_t) \mapsto q(M z_t)$
-before observation `eloglik` and `GaussianObservationMstep`, keeping
-`observations.py` unaware of auxiliary state dimensions and keeping `XFADS`
-`Approx`-agnostic while ELBO KL remains in the full Markov state space.
+states (such as `HidaMatern`) map state moments `(mean_z, cov_z)` into latent
+space `(mean_f, cov_f)` via `XFADS.latent_moments(moment)` before analytic
+`GLM.eloglik_moments` and `GaussianObservationMstep`, without introducing a
+second `Approx` instance.
 
 ## Adding a New Distribution
 

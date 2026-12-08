@@ -525,11 +525,9 @@ def test_gaussian_observation_stat_matches_dense_diag(
     model = XFADS(gaussian_model_conf, jrnd.key(0))
     t, y, u, c = gaussian_sample_data
     _, moment, _ = model(t, y, u, c, key=jrnd.key(1))
-    stat = gaussian_observation_stat(
-        t, y, moment, model.approx, model.observation.readout
-    )
+    mean_z, cov_z = model.latent_moments(moment)
+    stat = gaussian_observation_stat(t, y, mean_z, cov_z, model.observation.readout)
 
-    mean_z, cov_z = jax.vmap(jax.vmap(model.approx.unpack))(moment)
     mean_y = jax.vmap(jax.vmap(model.observation.readout))(t, mean_z)
     C = model.observation.readout.weight
     dense_var = jax.vmap(jax.vmap(lambda cov: jnp.diag(C @ cov @ C.T)))(cov_z)

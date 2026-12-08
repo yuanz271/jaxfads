@@ -9,7 +9,7 @@ in their respective modules.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, ClassVar
 
 from gearax.mixin import SubclassRegistryMixin
 from gearax.modules import ConfModule
@@ -356,6 +356,8 @@ class Dynamics(SubclassRegistryMixin, ConfModule):  # pyright: ignore[reportImpl
     Concrete subclasses implement ``eval(z, u, c)``.
     """
 
+    fixed_prior: ClassVar[bool] = False
+
     @abstractmethod
     def eval(self, z: Array, u: Array, c: Array, *, key=None) -> Array:
         """
@@ -391,20 +393,18 @@ class Dynamics(SubclassRegistryMixin, ConfModule):  # pyright: ignore[reportImpl
         """
         return self.eval(*args, **kwargs)
 
-    def obs_dim(self) -> int | None:
-        """Observed latent dimension exposed to the observation model.
+    def latent_dim(self) -> int:
+        """Dimensionality of the latent space exposed to the observation model."""
+        return int(self.conf.state_dim)
 
-        Returning ``None`` means observations read out the full ``state_dim``.
+    def state_to_latent(self, mean: Array, cov: Array) -> tuple[Array, Array]:
+        """Map Gaussian state-space moments ``(mean, cov)`` into latent space.
+
+        Default is the identity map (latent space coincides with state space).
+        Supports arbitrary leading batch/time axes ``(..., state_dim)`` and
+        ``(..., state_dim, state_dim)``.
         """
-        return None
-
-    def obs_approx(self, approx: Approx) -> Approx:
-        """Return the ``Approx`` matching the projected observation-facing space."""
-        return approx
-
-    def project_moment(self, moment: Array, approx: Approx) -> Array:
-        """Project state-space moment parameters to the observation-facing space."""
-        return moment
+        return mean, cov
 
     def init_prior_and_noise(self, approx: Approx) -> tuple[Array, Array] | None:
         """Optionally return coupled free-form ``(prior, noise)`` arrays."""

@@ -30,12 +30,10 @@ def _project_psd(cov, floor):
     return (eigenvectors * jnp.maximum(eigenvalues, floor)) @ eigenvectors.T
 
 
-def gaussian_observation_stat(t, y, moment, approx, readout):
-    unpack = jax.vmap(jax.vmap(approx.unpack))
-    mean_z, cov_z = unpack(moment)
-    mean_y = jax.vmap(jax.vmap(readout))(t, mean_z)
+def gaussian_observation_stat(t, y, mean, cov, readout):
+    mean_y = jax.vmap(jax.vmap(readout))(t, mean)
     residual_sq = (y - mean_y) ** 2
-    propagated_var = quadratic_diag(readout.weight, cov_z)
+    propagated_var = quadratic_diag(readout.weight, cov)
     return residual_sq + propagated_var
 
 
@@ -60,18 +58,8 @@ class GaussianObservationMstep:
         likelihood = observation.likelihood
         if not hasattr(likelihood, "unconstrained_cov"):
             return model
-        dynamics = getattr(model, "dynamics", None)
-        if dynamics is not None:
-            obs_approx = dynamics.obs_approx(model.approx)
-            obs_moment = jax.vmap(
-                jax.vmap(lambda m: dynamics.project_moment(m, model.approx))
-            )(moment)
-        else:
-            obs_approx = model.approx
-            obs_moment = moment
-        stat = gaussian_observation_stat(
-            t, y, obs_moment, obs_approx, observation.readout
-        )
+        mean_f, cov_f = model.latent_moments(moment)
+        stat = gaussian_observation_stat(t, y, mean_f, cov_f, observation.readout)
         valid = jnp.isfinite(y)
         sums = jnp.sum(jnp.where(valid, stat, 0), axis=(0, 1))
         counts = jnp.sum(valid, axis=(0, 1))

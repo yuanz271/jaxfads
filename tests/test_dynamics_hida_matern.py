@@ -6,7 +6,6 @@ from math import factorial
 
 import chex
 import equinox as eqx
-import jax
 import numpy as np
 import pytest
 from jax import numpy as jnp
@@ -85,7 +84,7 @@ def _model_conf(
 
 
 def _selection_matrix(dyn: HidaMatern) -> np.ndarray:
-    k = dyn.obs_dim()
+    k = dyn.latent_dim()
     l_dim = dyn.Af.shape[0]
     M = np.zeros((k, l_dim), dtype=np.float64)
     for row, (offset, scale) in enumerate(zip(dyn._offsets, dyn._scales, strict=True)):
@@ -110,7 +109,7 @@ def test_hida_matern_lyapunov_and_autocovariance_identity(order, omega, sigma):
     )
 
     assert dyn.Af.shape == (expected_dim, expected_dim)
-    assert dyn.obs_dim() == 1
+    assert dyn.latent_dim() == 1
     Q0, Qf = dyn.prior_and_noise_cov()
     Af_np, Q0_np, Qf_np = np.asarray(dyn.Af), np.asarray(Q0), np.asarray(Qf)
 
@@ -272,21 +271,29 @@ def test_hida_matern_projection_matches_padded_readout(likelihood):
             "readout_init": None,
         },
     })
-    M = jnp.asarray(_selection_matrix(model_hm.dynamics), dtype=jnp.float32)
     C_k = model_hm.observation.readout.weight
     b_k = model_hm.observation.readout.layer.bias
+    M = jnp.asarray(_selection_matrix(model_hm.dynamics), dtype=C_k.dtype)
     model_pad = XFADS(conf_pad, jr.key(0))
-    model_pad = jax.tree_util.tree_map(lambda x: x, model_pad)
     obs_pad = model_pad.observation.set_readout(weight=C_k @ M, bias=b_k)
     model_pad = eqx.tree_at(lambda m: m.observation, model_pad, obs_pad)
 
     # Compare batch_elbo on identical L-space posterior/predictive moments
     _, moment, moment_p = model_hm(t, y, u, c, key=jr.key(2))
+    mean_f, cov_f = model_hm.latent_moments(moment)
+    assert mean_f.shape == (n_trials, n_steps, 2)
+    assert cov_f.shape == (n_trials, n_steps, 2, 2)
+
     elbo_key = jr.key(3)
     elbo_hm = batch_elbo(model_hm, elbo_key, t, moment, moment_p, y, beta=0.7)
     elbo_pad = batch_elbo(model_pad, elbo_key, t, moment, moment_p, y, beta=0.7)
-    # Extra obs_approx.unpack adds _EPS=1e-6 to cov_f (O(_EPS / r) ~ 2e-6 here).
-    chex.assert_trees_all_close(elbo_hm, elbo_pad, rtol=1e-4, atol=1e-4)
+    # In Gaussian.eloglik_moments, cov_damped adds _EPS=1e-6 in K-space vs L-space;
+    # on Ampere+ GPU, linear readout matmuls use TF32 (~3e-5).
+    if elbo_hm.dtype == jnp.float64:
+        tol = 1e-12 if likelihood == "Poisson" else 1e-5
+    else:
+        tol = 1e-4
+    chex.assert_trees_all_close(elbo_hm, elbo_pad, rtol=tol, atol=tol)
 
     # Also verify GaussianObservationMstep parity against padded readout
     if likelihood == "Gaussian":
@@ -297,8 +304,8 @@ def test_hida_matern_projection_matches_padded_readout(likelihood):
         chex.assert_trees_all_close(
             upd_hm.observation.likelihood.cov(),
             upd_pad.observation.likelihood.cov(),
-            rtol=1e-4,
-            atol=1e-4,
+            rtol=tol,
+            atol=tol,
         )
 
 
