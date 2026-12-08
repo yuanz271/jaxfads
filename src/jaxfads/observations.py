@@ -51,9 +51,9 @@ def register_readout_init(name: str) -> Callable:
     The decorated function must have signature
     ``(y: Array, conf) -> (C | None, bias)`` where *C* is the weight
     matrix (or ``None`` to leave weights unchanged) and *bias* is the
-    readout bias in observation space.  ``GLM.initialize`` applies the
-    likelihood's link function (e.g. ``log`` for Poisson) to *bias*
-    before setting it on the readout.
+    readout bias in observation space.  ``GLM.initialize`` maps both *weight*
+    and *bias* through the likelihood's link (via ``likelihood.link_weight``
+    and ``likelihood.link``) before setting them on the readout.
 
     Parameters
     ----------
@@ -105,14 +105,14 @@ def _init_bias(y: Array, n_steps: int) -> Array:
     return jnp.mean(y.reshape(-1, y.shape[-1]), axis=0)  # (obs_dim,)
 
 
-def _fa_weight(y_centered: Array, state_dim: int, obs_noise_var: float) -> Array:
+def _fa_weight(y_centered: Array, latent_dim: int, obs_noise_var: float) -> Array:
     """Estimate Factor Analysis loading matrix from centred data.
 
     Parameters
     ----------
     y_centered : Array, shape (N, T, obs_dim) or (N*T, obs_dim)
         Observations with bias removed.
-    state_dim : int
+    latent_dim : int
         Number of latent dimensions (columns of the loading matrix).
     obs_noise_var : float
         Isotropic observation noise variance to subtract.  Use ``0.0``
@@ -120,7 +120,7 @@ def _fa_weight(y_centered: Array, state_dim: int, obs_noise_var: float) -> Array
 
     Returns
     -------
-    Array, shape (obs_dim, state_dim)
+    Array, shape (obs_dim, latent_dim)
         Loading matrix with sign disambiguation via skewness.
     """
     y_flat = y_centered.reshape(-1, y_centered.shape[-1])
@@ -133,8 +133,8 @@ def _fa_weight(y_centered: Array, state_dim: int, obs_noise_var: float) -> Array
     eigvals = eigvals[::-1]
     eigvecs = eigvecs[:, ::-1]
 
-    top_vals = jnp.maximum(eigvals[:state_dim], 0.0)
-    C_fa = eigvecs[:, :state_dim] * jnp.sqrt(top_vals)  # (obs_dim, state_dim)
+    top_vals = jnp.maximum(eigvals[:latent_dim], 0.0)
+    C_fa = eigvecs[:, :latent_dim] * jnp.sqrt(top_vals)  # (obs_dim, latent_dim)
 
     # Sign disambiguation via skewness
     z_proj = y_flat @ C_fa
@@ -188,14 +188,14 @@ def _fa_init(y: Array, conf: Any) -> tuple[Array, Array]:
 
     Returns
     -------
-    C : Array, shape (obs_dim, state_dim)
+    C : Array, shape (obs_dim, latent_dim)
         Factor Analysis loading matrix.
     bias : Array
         Mean observations — shape ``(obs_dim,)`` or ``(T, obs_dim)``.
     """
     bias = _init_bias(y, conf.get("n_steps", 0))
     y_centered = y - bias
-    C = _fa_weight(y_centered, conf.state_dim, _resolve_obs_noise_var(conf))
+    C = _fa_weight(y_centered, conf.latent_dim, _resolve_obs_noise_var(conf))
     return C, bias
 
 
@@ -218,14 +218,14 @@ def make_readout(conf, key: Array) -> StationaryLinear | VariantBiasLinear:
     n_steps = conf.get("n_steps", 0)
     if n_steps > 0:
         return VariantBiasLinear(
-            conf.state_dim,
+            conf.latent_dim,
             conf.observation_dim,
             n_steps,
             key=key,
             norm_readout=conf.norm_readout,
         )
     return StationaryLinear(
-        conf.state_dim,
+        conf.latent_dim,
         conf.observation_dim,
         key=key,
         norm_readout=conf.norm_readout,
@@ -262,6 +262,25 @@ class Likelihood(Protocol):
         """
         ...
 
+    @staticmethod
+    def link_weight(weight: Array, bias: Array) -> Array:
+        """
+        Map observation-space linear loadings into natural parameter space.
+
+        Parameters
+        ----------
+        weight : Array, shape (obs_dim, latent_dim)
+            Loading matrix estimated in observation-mean space.
+        bias : Array, shape (obs_dim,) or (T, obs_dim)
+            Baseline mean in observation space.
+
+        Returns
+        -------
+        Array, shape (obs_dim, latent_dim)
+            Loading matrix in natural parameter space.
+        """
+        ...
+
     def initialize(self, t: Array, y: Array, u: Array, c: Array) -> "Likelihood":
         """
         Initialize likelihood parameters from data statistics.
@@ -285,6 +304,19 @@ class Likelihood(Protocol):
     ) -> Array:
         """
         Compute expected log-likelihood of observations.
+        """
+        ...
+
+    def eloglik_moments(
+        self,
+        t: Array,
+        mean: Array,
+        cov: Array,
+        y: Array,
+        readout: Callable[..., Array],
+    ) -> Array:
+        """
+        Compute expected log-likelihood from latent-space ``(mean, cov)``.
         """
         ...
 
@@ -382,6 +414,10 @@ class GLM(Observation):
         """
         return self.likelihood.eloglik(key, t, moment, y, approx, mc_size, self.readout)
 
+    def eloglik_moments(self, t: Array, mean: Array, cov: Array, y: Array) -> Array:
+        """Compute expected log-likelihood from latent-space ``(mean, cov)``."""
+        return self.likelihood.eloglik_moments(t, mean, cov, y, self.readout)
+
     def set_readout(
         self, weight: Array | None = None, bias: Array | None = None
     ) -> "GLM":
@@ -391,7 +427,7 @@ class GLM(Observation):
         Parameters
         ----------
         weight : Array or None, optional
-            Weight matrix of shape (observation_dim, state_dim).
+            Weight matrix of shape (observation_dim, latent_dim).
             If ``None``, the weight is left unchanged.
         bias : Array or None, optional
             Bias vector of shape (observation_dim,) for
@@ -462,7 +498,7 @@ class GLM(Observation):
             weight, bias = init_fn(y, self.conf)
 
             if weight is not None:
-                readout = readout.set_weight(weight)
+                readout = readout.set_weight(likelihood.link_weight(weight, bias))
             readout = readout.set_bias(likelihood.link(bias))
 
         return eqx.tree_at(
@@ -537,6 +573,12 @@ class Poisson(eqx.Module, strict=True):
         """
         return jnp.log(jnp.maximum(y, _EPS))
 
+    @staticmethod
+    def link_weight(weight: Array, bias: Array) -> Array:
+        """Convert count-space loadings ``C`` to log-rate space ``C / rate``."""
+        rate = jnp.mean(bias, axis=0) if bias.ndim == 2 else bias
+        return weight / jnp.maximum(rate, _EPS)[:, None]
+
     def eloglik(
         self,
         key: Array,
@@ -581,15 +623,19 @@ class Poisson(eqx.Module, strict=True):
         correction for the exponential nonlinearity.
         """
         mean_z, cov_z = approx.unpack(moment)
-        eta = readout(t, mean_z)
+        return self.eloglik_moments(t, mean_z, cov_z, y, readout)
+
+    def eloglik_moments(
+        self, t: Array, mean: Array, cov: Array, y: Array, readout
+    ) -> Array:
+        """Compute analytic Poisson expected log-likelihood from ``(mean, cov)``."""
+        eta = readout(t, mean)
         C = readout.weight
-        cvc = quadratic_diag(C, cov_z)
+        cvc = quadratic_diag(C, cov)
         loglam = eta + 0.5 * cvc
-        # loglam = jnp.where(loglam < _MAX_LOGRATE, loglam, jnp.log(loglam))
         loglam = jnp.minimum(loglam, _MAX_LOGRATE)
         lam = jnp.exp(loglam)
-        ll = jnp.sum(y * eta - lam)
-        return ll
+        return jnp.sum(y * eta - lam)
 
 
 class Gaussian(eqx.Module, strict=True):
@@ -649,6 +695,12 @@ class Gaussian(eqx.Module, strict=True):
             Same values (identity transform).
         """
         return y
+
+    @staticmethod
+    def link_weight(weight: Array, bias: Array) -> Array:
+        """Identity link preserves observation-space linear loadings."""
+        del bias
+        return weight
 
     def cov(self):
         """
@@ -717,15 +769,15 @@ class Gaussian(eqx.Module, strict=True):
         Uses the matrix determinant lemma and Woodbury identity to avoid ever
         forming the dense ``(observation_dim, observation_dim)`` covariance
         matrix ``Sigma_y = R + C @ Cov(z) @ C.T``. This matters when
-        ``observation_dim >> state_dim`` (e.g. a linear readout onto raw,
+        ``observation_dim >> latent_dim`` (e.g. a linear readout onto raw,
         high-dimensional observations): the naive dense form costs
         ``O(observation_dim**2)`` memory and ``O(observation_dim**3)`` time
         (a Cholesky factorization) per time step per trial in a batch; the
-        Woodbury form below costs ``O(observation_dim * state_dim)`` memory
-        and ``O(observation_dim * state_dim**2 + state_dim**3)`` time
+        Woodbury form below costs ``O(observation_dim * latent_dim)`` memory
+        and ``O(observation_dim * latent_dim**2 + latent_dim**3)`` time
         instead.
 
-        The one ``O(observation_dim * state_dim**2)`` contraction
+        The one ``O(observation_dim * latent_dim**2)`` contraction
         (``C.T @ diag(1/r) @ C``) depends only on the (trainable) readout
         weight ``C`` and observation noise ``r`` -- not on ``moment``, ``t``,
         or the batch/time index -- so under ``jax.vmap`` over batch and time
@@ -733,13 +785,19 @@ class Gaussian(eqx.Module, strict=True):
         than once per (batch, time) instance.
         """
         mean_z, cov_z = approx.unpack(moment)
-        mean_y = readout(t, mean_z)
-        C = readout.weight  # (d, m): d = observation_dim, m = state_dim
+        return self.eloglik_moments(t, mean_z, cov_z, y, readout)
+
+    def eloglik_moments(
+        self, t: Array, mean: Array, cov: Array, y: Array, readout
+    ) -> Array:
+        """Compute analytic Gaussian expected log-likelihood from ``(mean, cov)``."""
+        mean_y = readout(t, mean)
+        C = readout.weight  # (d, m): d = observation_dim, m = latent_dim
         r = self.cov()  # (d,)
 
         d = r.shape[-1]
-        m = cov_z.shape[-1]
-        eye_m = jnp.eye(m, dtype=cov_z.dtype)
+        m = cov.shape[-1]
+        eye_m = jnp.eye(m, dtype=cov.dtype)
         delta = y - mean_y  # (d,)
         r_inv = 1.0 / r  # (d,)
 
@@ -750,8 +808,8 @@ class Gaussian(eqx.Module, strict=True):
 
             # Per-(batch,time): whitened Woodbury form I + L_z^T K L_z avoids
             # inverting Sigma_z + eps * I and cancels log|Sigma_z| algebraically.
-            cov_z_damped = cov_z + _EPS * eye_m
-            L_z = jnp.linalg.cholesky(cov_z_damped)
+            cov_damped = cov + _EPS * eye_m
+            L_z = jnp.linalg.cholesky(cov_damped)
             M_w = eye_m + L_z.T @ K @ L_z
             M_w = 0.5 * (M_w + M_w.T)
             L_Mw = jnp.linalg.cholesky(M_w)

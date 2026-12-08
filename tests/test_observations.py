@@ -5,15 +5,16 @@ from jax import numpy as jnp
 from jax import random as jrnd
 from omegaconf import OmegaConf
 
+from jaxfads.constraints import _EPS
 from jaxfads.distributions import MVN
-from jaxfads.observations import GLM, quadratic_diag
+from jaxfads.observations import GLM, Gaussian, quadratic_diag
 
 
-def _poisson_conf(state_dim: int, observation_dim: int, *, n_steps: int = 0):
+def _poisson_conf(latent_dim: int, observation_dim: int, *, n_steps: int = 0):
     return OmegaConf.create(
         dict(
             model="GLM",
-            state_dim=state_dim,
+            latent_dim=latent_dim,
             observation_dim=observation_dim,
             n_steps=n_steps,
             norm_readout=False,
@@ -24,11 +25,11 @@ def _poisson_conf(state_dim: int, observation_dim: int, *, n_steps: int = 0):
     )
 
 
-def _gaussian_conf(state_dim: int, observation_dim: int, *, n_steps: int = 0):
+def _gaussian_conf(latent_dim: int, observation_dim: int, *, n_steps: int = 0):
     return OmegaConf.create(
         dict(
             model="GLM",
-            state_dim=state_dim,
+            latent_dim=latent_dim,
             observation_dim=observation_dim,
             cov=[1.0] * observation_dim,
             n_steps=n_steps,
@@ -96,6 +97,46 @@ def test_fa_default_initialize_sets_weight_and_bias():
 
     chex.assert_tree_all_finite(initialized.readout.weight)
     chex.assert_tree_all_finite(initialized.readout.layer.bias)
+
+
+@pytest.mark.parametrize("n_steps", [0, 5])
+def test_poisson_fa_initialize_scales_weight_to_lograte_space(n_steps):
+    """Poisson GLM.initialize maps count-space FA weight into log-rate space."""
+    key = jrnd.key(11)
+    latent_dim, obs_dim, batch, time_steps = 2, 4, 24, 5
+    z = jrnd.normal(key, (batch, time_steps, latent_dim))
+    c_true = 0.4 * jrnd.normal(jrnd.key(12), (obs_dim, latent_dim))
+    rate = 5.0 * jnp.exp(z @ c_true.T)
+    y = jrnd.poisson(jrnd.key(13), rate).astype(jnp.result_type(1.0))
+    # Force one dead/zero feature to test the sparse-rate floor stays finite.
+    y = y.at[:, :, -1].set(0.0)
+
+    t = jnp.arange(time_steps)
+    u = jnp.zeros((batch, time_steps, 0))
+    c = jnp.zeros((batch, time_steps, 0))
+
+    poisson_obs = GLM(_poisson_conf(latent_dim, obs_dim, n_steps=n_steps), jrnd.key(0))
+    poisson_init = poisson_obs.initialize(t, y, u, c)
+
+    g_conf = _gaussian_conf(latent_dim, obs_dim, n_steps=n_steps)
+    g_conf.cov = [0.0] * obs_dim
+    count_init = GLM(g_conf, jrnd.key(0)).initialize(t, y, u, c)
+
+    mean_rate = jnp.mean(y, axis=(0, 1))
+    expected_w = count_init.readout.weight / jnp.maximum(mean_rate, _EPS)[:, None]
+    chex.assert_trees_all_close(poisson_init.readout.weight, expected_w)
+    chex.assert_tree_all_finite(poisson_init.readout.weight)
+    bias_arr = (
+        poisson_init.readout.layer.bias if n_steps == 0 else poisson_init.readout.biases
+    )
+    chex.assert_tree_all_finite(bias_arr)
+    assert float(jnp.linalg.norm(poisson_init.readout.weight)) < float(
+        jnp.linalg.norm(count_init.readout.weight)
+    )
+    chex.assert_trees_all_close(
+        Gaussian.link_weight(count_init.readout.weight, mean_rate),
+        count_init.readout.weight,
+    )
 
 
 def test_unknown_readout_init_raises():

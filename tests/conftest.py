@@ -1,11 +1,17 @@
-import pytest
 import equinox as eqx
+import pytest
 from jax import Array
+from jax import numpy as jnp
 
 from jaxfads.base import Approx, Dynamics
 from jaxfads.distributions import MVN
 
 _STATE_DIM = 2
+
+
+def active_ulp() -> float:
+    """Machine epsilon for the session's active default float dtype (f32 or f64)."""
+    return float(jnp.finfo(jnp.result_type(1.0)).eps)
 
 
 @pytest.fixture

@@ -175,7 +175,7 @@ def batch_elbo(
         jax.vmap(
             partial(
                 vi.elbo,
-                eloglik=model.observation.eloglik,
+                eloglik=model.eloglik,
                 approx=model.approx,
                 mc_size=model.conf.mc_size,
                 beta=beta,
@@ -676,6 +676,16 @@ def train(
     )
     model_transformations = configured_transforms + tuple(model_transformations)
 
+    model_frozen_paths = list(model.frozen_paths())
+    model_frozen_set = set(model_frozen_paths)
+    for transform in model_transformations:
+        overlap = model_frozen_set & set(transform.frozen_paths(model))
+        if overlap:
+            raise ValueError(
+                f"{type(transform).__name__} conflicts with model-frozen paths: "
+                f"{sorted(overlap)}"
+            )
+
     t0 = time.perf_counter()
 
     key = jr.key(conf.seed)
@@ -741,7 +751,11 @@ def train(
         for transform in model_transformations
         for path in transform.frozen_paths(model)
     ]
-    freeze_paths = [str(p) for p in conf.freeze_paths] + transform_paths
+    freeze_paths = list(
+        dict.fromkeys(
+            [str(p) for p in conf.freeze_paths] + model_frozen_paths + transform_paths
+        )
+    )
     for path in freeze_paths:
         parts = tuple(path.split("."))
         _ = _resolve_attr_path(model, parts)  # fail fast if path is invalid

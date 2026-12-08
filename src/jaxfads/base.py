@@ -9,7 +9,7 @@ in their respective modules.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, ClassVar
 
 from gearax.mixin import SubclassRegistryMixin
 from gearax.modules import ConfModule
@@ -356,6 +356,8 @@ class Dynamics(SubclassRegistryMixin, ConfModule):  # pyright: ignore[reportImpl
     Concrete subclasses implement ``eval(z, u, c)``.
     """
 
+    fixed_prior: ClassVar[bool] = False
+
     @abstractmethod
     def eval(self, z: Array, u: Array, c: Array, *, key=None) -> Array:
         """
@@ -390,6 +392,34 @@ class Dynamics(SubclassRegistryMixin, ConfModule):  # pyright: ignore[reportImpl
             Result of eval(*args, **kwargs).
         """
         return self.eval(*args, **kwargs)
+
+    # State -> latent bottleneck (analogous to the LFADS factor layer between
+    # Markov generator state and observation readout; identity by default).
+    def latent_dim(self) -> int:
+        """Dimensionality of the latent space exposed to the observation model."""
+        return int(self.conf.state_dim)
+
+    def state_to_latent(self, mean: Array, cov: Array) -> tuple[Array, Array]:
+        """Map Gaussian state-space moments ``(mean, cov)`` into latent space.
+
+        Default is the identity map (latent space coincides with state space).
+        Supports arbitrary leading batch/time axes ``(..., state_dim)`` and
+        ``(..., state_dim, state_dim)``.
+        """
+        return mean, cov
+
+    def init_prior_and_noise(self, approx: Approx) -> tuple[Array, Array] | None:
+        """Optionally return coupled free-form ``(prior, noise)`` arrays."""
+        del approx
+        return None
+
+    def validate_integrator(self, integrator: Integrator) -> None:
+        """Validate compatibility with the configured integrator."""
+        del integrator
+
+    def frozen_paths(self) -> list[str]:
+        """Return receiver-relative leaf paths that must stay frozen in training."""
+        return []
 
 
 class Integrator(SubclassRegistryMixin, ABC):
@@ -443,7 +473,6 @@ class Observation(SubclassRegistryMixin, ConfModule):
         Initialize observation parameters from data statistics.
         """
         ...
-
 
 
 class Encoder(SubclassRegistryMixin, ConfModule):

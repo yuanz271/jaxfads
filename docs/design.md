@@ -306,6 +306,22 @@ This coupling is deliberate — it lets each `Observation` subclass
 pick the most efficient evaluation path for its likelihood family
 and the given posterior approximation.
 
+### State, latent, and observation spaces
+
+XFADS distinguishes three conceptual spaces: Markov **state space**
+(`state_dim = L`, where `Dynamics`, `Approx`, filtering, and ELBO KL operate),
+**latent space** (`latent_dim = K`, transformed from state space via
+`Dynamics.state_to_latent`, identity by default), and **observation space**
+(`observation_dim = N`, read out from latent space by `Observation`).
+
+`Dynamics` exposes optional default hooks (`fixed_prior`, `latent_dim`,
+`state_to_latent`, `init_prior_and_noise`, `validate_integrator`, and
+`frozen_paths`) that default to identity/no-ops. Dynamics with auxiliary Markov
+states (such as `HidaMatern`) map state moments `(mean_z, cov_z)` into latent
+space `(mean_f, cov_f)` via `XFADS.latent_moments(moment)` before analytic
+`GLM.eloglik_moments` and `GaussianObservationMstep`, without introducing a
+second `Approx` instance.
+
 ## Adding a New Distribution
 
 1. Subclass `Approx` in a new module under `src/jaxfads/distributions/`.
