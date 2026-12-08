@@ -391,6 +391,34 @@ class Dynamics(SubclassRegistryMixin, ConfModule):  # pyright: ignore[reportImpl
         """
         return self.eval(*args, **kwargs)
 
+    def obs_dim(self) -> int | None:
+        """Observed latent dimension exposed to the observation model.
+
+        Returning ``None`` means observations read out the full ``state_dim``.
+        """
+        return None
+
+    def obs_approx(self, approx: Approx) -> Approx:
+        """Return the ``Approx`` matching the projected observation-facing space."""
+        return approx
+
+    def project_moment(self, moment: Array, approx: Approx) -> Array:
+        """Project state-space moment parameters to the observation-facing space."""
+        return moment
+
+    def init_prior_and_noise(self, approx: Approx) -> tuple[Array, Array] | None:
+        """Optionally return coupled free-form ``(prior, noise)`` arrays."""
+        del approx
+        return None
+
+    def validate_integrator(self, integrator: Integrator) -> None:
+        """Validate compatibility with the configured integrator."""
+        del integrator
+
+    def frozen_paths(self) -> list[str]:
+        """Return receiver-relative leaf paths that must stay frozen in training."""
+        return []
+
 
 class Integrator(SubclassRegistryMixin, ABC):
     """Abstract base class for state-evolution integrators in XFADS."""
@@ -443,7 +471,6 @@ class Observation(SubclassRegistryMixin, ConfModule):
         Initialize observation parameters from data statistics.
         """
         ...
-
 
 
 class Encoder(SubclassRegistryMixin, ConfModule):

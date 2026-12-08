@@ -60,8 +60,17 @@ class GaussianObservationMstep:
         likelihood = observation.likelihood
         if not hasattr(likelihood, "unconstrained_cov"):
             return model
+        dynamics = getattr(model, "dynamics", None)
+        if dynamics is not None:
+            obs_approx = dynamics.obs_approx(model.approx)
+            obs_moment = jax.vmap(
+                jax.vmap(lambda m: dynamics.project_moment(m, model.approx))
+            )(moment)
+        else:
+            obs_approx = model.approx
+            obs_moment = moment
         stat = gaussian_observation_stat(
-            t, y, moment, model.approx, observation.readout
+            t, y, obs_moment, obs_approx, observation.readout
         )
         valid = jnp.isfinite(y)
         sums = jnp.sum(jnp.where(valid, stat, 0), axis=(0, 1))

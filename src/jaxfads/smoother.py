@@ -132,6 +132,7 @@ class XFADS(ConfModule):
     unconstrained_prior_natural: Any
     approx: Approx = eqx.field(static=True)
     noise: Array
+    _fixed_prior: bool = eqx.field(static=True)
 
     def __init__(
         self, conf, key=None
@@ -191,18 +192,30 @@ class XFADS(ConfModule):
         key, ky = jrnd.split(key)
         self.dynamics = Dynamics.get_subclass(dynamics_name)(dyn_conf, key=ky)
         self.integrator = Integrator.get_subclass(integrator_name)(dyn_conf)
+        self.dynamics.validate_integrator(self.integrator)
 
         approx_cls = Approx.get_subclass(self.conf.approx)
         approx_kwargs = dict(self.conf.approx_kwargs)
         approx_kwargs.setdefault("rank", self.conf.state_dim)
         approx = approx_cls(dim=self.conf.state_dim, **approx_kwargs)
         self.approx = approx
-        self.noise = approx.free_from_kw(scale=1.0)
 
+        prior_noise = self.dynamics.init_prior_and_noise(approx)
+        self._fixed_prior = prior_noise is not None
+        if prior_noise is not None:
+            prior_free, noise_free = prior_noise
+        else:
+            prior_free = approx.free_from_kw(scale=1.0)
+            noise_free = approx.free_from_kw(scale=1.0)
+        self.noise = noise_free
+
+        obs_state_dim = self.dynamics.obs_dim()
         obs_conf = OmegaConf.merge(
             self.conf.obs_conf,
             {
-                "state_dim": self.conf.state_dim,
+                "state_dim": (
+                    self.conf.state_dim if obs_state_dim is None else obs_state_dim
+                ),
                 "observation_dim": self.conf.observation_dim,
                 # Fail-fast validation for observation models that rely on
                 # Approx-specific helpers.
@@ -242,7 +255,14 @@ class XFADS(ConfModule):
             key, ky = jrnd.split(key)
             self.beta_encoder = encoders.BetaEncoder(enc_conf, ky)
 
-        self.unconstrained_prior_natural = self.approx.free_from_kw(scale=1.0)
+        self.unconstrained_prior_natural = prior_free
+
+    def frozen_paths(self) -> list[str]:
+        """Return root-relative leaf paths owned as fixed by this model."""
+        paths = [f"dynamics.{path}" for path in self.dynamics.frozen_paths()]
+        if self._fixed_prior:
+            paths.extend(["noise", "unconstrained_prior_natural"])
+        return paths
 
     def transition(self, z: Array, u: Array, c: Array, *, key=None) -> Array:
         """One-step latent transition composed from dynamics and integrator."""

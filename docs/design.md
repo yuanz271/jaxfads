@@ -306,6 +306,16 @@ This coupling is deliberate — it lets each `Observation` subclass
 pick the most efficient evaluation path for its likelihood family
 and the given posterior approximation.
 
+### Dynamics-owned observation projection and prior hooks
+
+`Dynamics` provides optional default methods (`obs_dim`, `obs_approx`,
+`project_moment`, `init_prior_and_noise`, `validate_integrator`, and
+`frozen_paths`) that default to identity/no-ops. Dynamics with auxiliary Markov
+states (such as `HidaMatern`) use these hooks to project $q(z_t) \mapsto q(M z_t)$
+before observation `eloglik` and `GaussianObservationMstep`, keeping
+`observations.py` unaware of auxiliary state dimensions and keeping `XFADS`
+`Approx`-agnostic while ELBO KL remains in the full Markov state space.
+
 ## Adding a New Distribution
 
 1. Subclass `Approx` in a new module under `src/jaxfads/distributions/`.

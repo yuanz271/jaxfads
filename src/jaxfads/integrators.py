@@ -66,11 +66,10 @@ class RK4(Integrator):
 
 
 class Identity(Integrator):
-    """Pass-through integrator."""
+    """Pass-through integrator for discrete-time or self-discretizing dynamics."""
 
     def __init__(self, conf):
-        if _has_attr(conf, "dt"):
-            raise ValueError("Identity must not receive dyn_conf.dt.")
+        del conf
 
     def step(
         self,
@@ -84,4 +83,4 @@ class Identity(Integrator):
         return dynamics.eval(z, u, c, key=key)
 
 
-__all__ = ["Euler", "RK4", "Identity"]
+__all__ = ["RK4", "Euler", "Identity"]
