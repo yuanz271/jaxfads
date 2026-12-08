@@ -17,6 +17,9 @@
 * `integrators.Identity` now acts as a pure pass-through integrator (ignoring
   `dyn_conf.dt`), and `train()` fails fast when a transform's `frozen_paths`
   conflicts with `model.frozen_paths()`.
+* Fixed Poisson Factor Analysis readout initialization (`Poisson.link_weight`
+  in `GLM.initialize`) to convert count-space loadings into log-rate space
+  (`weight / max(rate, _EPS)`) rather than keeping `C` in count units.
 * **Breaking (direct component callers):** `GLM`, `make_readout`, and
   `_fa_init` now read `conf.latent_dim` (injected by `XFADS.__init__`), and
   `gaussian_observation_stat` takes `(t, y, mean, cov, readout)`.

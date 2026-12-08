@@ -51,9 +51,9 @@ def register_readout_init(name: str) -> Callable:
     The decorated function must have signature
     ``(y: Array, conf) -> (C | None, bias)`` where *C* is the weight
     matrix (or ``None`` to leave weights unchanged) and *bias* is the
-    readout bias in observation space.  ``GLM.initialize`` applies the
-    likelihood's link function (e.g. ``log`` for Poisson) to *bias*
-    before setting it on the readout.
+    readout bias in observation space.  ``GLM.initialize`` maps both *weight*
+    and *bias* through the likelihood's link (via ``likelihood.link_weight``
+    and ``likelihood.link``) before setting them on the readout.
 
     Parameters
     ----------
@@ -259,6 +259,25 @@ class Likelihood(Protocol):
         -------
         Array
             Transformed values in natural parameter space.
+        """
+        ...
+
+    @staticmethod
+    def link_weight(weight: Array, bias: Array) -> Array:
+        """
+        Map observation-space linear loadings into natural parameter space.
+
+        Parameters
+        ----------
+        weight : Array, shape (obs_dim, latent_dim)
+            Loading matrix estimated in observation-mean space.
+        bias : Array, shape (obs_dim,) or (T, obs_dim)
+            Baseline mean in observation space.
+
+        Returns
+        -------
+        Array, shape (obs_dim, latent_dim)
+            Loading matrix in natural parameter space.
         """
         ...
 
@@ -479,7 +498,7 @@ class GLM(Observation):
             weight, bias = init_fn(y, self.conf)
 
             if weight is not None:
-                readout = readout.set_weight(weight)
+                readout = readout.set_weight(likelihood.link_weight(weight, bias))
             readout = readout.set_bias(likelihood.link(bias))
 
         return eqx.tree_at(
@@ -553,6 +572,12 @@ class Poisson(eqx.Module, strict=True):
             Log-transformed values in natural parameter space.
         """
         return jnp.log(jnp.maximum(y, _EPS))
+
+    @staticmethod
+    def link_weight(weight: Array, bias: Array) -> Array:
+        """Convert count-space loadings ``C`` to log-rate space ``C / rate``."""
+        rate = jnp.mean(bias, axis=0) if bias.ndim == 2 else bias
+        return weight / jnp.maximum(rate, _EPS)[:, None]
 
     def eloglik(
         self,
@@ -670,6 +695,12 @@ class Gaussian(eqx.Module, strict=True):
             Same values (identity transform).
         """
         return y
+
+    @staticmethod
+    def link_weight(weight: Array, bias: Array) -> Array:
+        """Identity link preserves observation-space linear loadings."""
+        del bias
+        return weight
 
     def cov(self):
         """
