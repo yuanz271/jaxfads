@@ -339,7 +339,10 @@ def test_hida_matern_trainer_conflict_and_automatic_freezing():
         {"sigma": 1.0, "rho": 0.5, "omega": 0.0, "order": 1},
         {"sigma": 1.0, "rho": 0.8, "omega": 1.5, "order": 0},
     ]
-    obs_dim, n_trials, n_steps = 6, 8, 12
+    obs_dim, n_steps = 6, 12
+    n_devices = jax.device_count()
+    batch_size = n_devices * ((4 + n_devices - 1) // n_devices)
+    n_trials = 2 * batch_size
     model = XFADS(
         _model_conf(kernels=kernels, obs_dim=obs_dim, readout_init=None),
         jr.key(0),
@@ -358,7 +361,7 @@ def test_hida_matern_trainer_conflict_and_automatic_freezing():
 
     # Default trainer config includes mvn_noise -> must fail before mutating noise
     with pytest.raises(ValueError, match="conflicts with model-frozen paths"):
-        train(model, data, conf={"max_epoch": 1, "batch_size": 4})
+        train(model, data, conf={"max_epoch": 1, "batch_size": batch_size})
 
     # Omitting mvn_noise (even with redundant user freeze_paths) trains cleanly
     trained = train(
@@ -366,7 +369,7 @@ def test_hida_matern_trainer_conflict_and_automatic_freezing():
         data,
         conf={
             "max_epoch": 2,
-            "batch_size": 4,
+            "batch_size": batch_size,
             "learning_rate": 1e-2,
             "seed": 0,
             "freeze_paths": ["noise"],
@@ -390,7 +393,10 @@ def test_hida_matern_save_load_roundtrip(tmp_path):
         {"sigma": 1.0, "rho": 0.5, "omega": 0.0, "order": 1},
         {"sigma": 1.5, "rho": 0.8, "omega": 2.0, "order": 0},
     ]
-    obs_dim, n_trials, n_steps = 6, 4, 10
+    obs_dim, n_steps = 6, 10
+    n_devices = jax.device_count()
+    batch_size = n_devices * ((4 + n_devices - 1) // n_devices)
+    n_trials = batch_size
     model = XFADS(
         _model_conf(kernels=kernels, obs_dim=obs_dim, readout_init=None),
         jr.key(0),
@@ -406,7 +412,7 @@ def test_hida_matern_save_load_roundtrip(tmp_path):
         data,
         conf={
             "max_epoch": 1,
-            "batch_size": 4,
+            "batch_size": batch_size,
             "learning_rate": 1e-3,
             "seed": 0,
             "model_transformations": [{"name": "gaussian_observation"}],

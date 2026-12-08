@@ -267,7 +267,7 @@ class ModelTransformation(Protocol):
 construction and optimizer initialization. This ensures that optimizer state
 is built from the actual initialized parameter arrays. `frozen_paths()`
 returns fully qualified, root-relative paths such as `"noise"`; the trainer
-combines these with `model.frozen_paths()` (if defined) and `conf.freeze_paths`
+combines these with `model.frozen_paths()` and `conf.freeze_paths`
 (deduplicated). Before running any transform initializer, the trainer raises
 `ValueError` if a transform's `frozen_paths(model)` overlaps `model.frozen_paths()`
 (for example, pairing default `mvn_noise` with a fixed-prior `HidaMatern` model).
