@@ -393,6 +393,8 @@ class Dynamics(SubclassRegistryMixin, ConfModule):  # pyright: ignore[reportImpl
         """
         return self.eval(*args, **kwargs)
 
+    # State -> latent bottleneck (analogous to the LFADS factor layer between
+    # Markov generator state and observation readout; identity by default).
     def latent_dim(self) -> int:
         """Dimensionality of the latent space exposed to the observation model."""
         return int(self.conf.state_dim)
