@@ -5,6 +5,7 @@ from jax import numpy as jnp
 from jax import random as jrnd
 
 from jaxfads.base import Approx
+from jaxfads.constraints import _EPS
 from jaxfads.distributions import MVN
 
 # rank=0 → diagonal, rank=dim → full
@@ -272,3 +273,16 @@ def test_mvn_layout_properties(rank, expected_full, expected_diag):
     free = mvn.cov_to_free(cov)
     _, cov_rec = mvn.unpack(mvn.canon_to_moment(mvn.free_to_canon(free)))
     chex.assert_trees_all_close(cov_rec, cov, atol=1e-4)
+    assert mvn.free_from_kw(scale=1.0).dtype == jnp.result_type(1.0)
+
+
+def test_mvn_natural_to_moment_consistent_damped_solve():
+    """natural_to_moment uses the same damped precision for both mean and cov."""
+    mvn = MVN(dim=2, rank=2)
+    # Rank-1 singular precision matrix: undamped solve would produce NaN/Inf.
+    h = jnp.array([1.0, -0.5])
+    J = jnp.array([[1.0, 1.0], [1.0, 1.0]])
+    mom = mvn.natural_to_moment(jnp.concatenate((h, J.ravel())))
+    mean, cov = mvn.unpack(mom)
+    chex.assert_tree_all_finite((mean, cov))
+    chex.assert_trees_all_close(mean, (cov - _EPS * jnp.eye(2)) @ h, rtol=1e-4)

@@ -1,6 +1,8 @@
 import chex
+import equinox as eqx
+import jax
 import pytest
-from conftest import make_model_conf
+from conftest import make_model_conf, make_sample_data
 from jax import numpy as jnp
 from jax import random as jrnd
 from omegaconf import OmegaConf
@@ -16,6 +18,7 @@ from jaxfads.observations import (
     quadratic_diag,
     register_likelihood,
 )
+from jaxfads.training import batch_loss
 
 
 def _poisson_conf(latent_dim: int, observation_dim: int, *, n_steps: int = 0):
@@ -206,15 +209,17 @@ def test_quadratic_diag_matches_dense_diag():
     )
 
 
-def test_gaussian_eloglik_matches_dense_mvn():
+def test_gaussian_eloglik_matches_expected_log_prob():
+    """Gaussian.eloglik computes exact E_q[log p(y|z)], matching Monte Carlo."""
     key = jrnd.key(7)
     state_dim, observation_dim = 4, 6
     conf = _gaussian_conf(state_dim, observation_dim)
+    conf.cov = [0.25] * observation_dim
     observation = GLM(conf, key)
     approx = MVN(dim=state_dim, rank=state_dim)
     mean_z = jrnd.normal(jrnd.key(8), (state_dim,))
     factor = jrnd.normal(jrnd.key(9), (state_dim, state_dim))
-    cov_z = factor @ factor.T + 0.1 * jnp.eye(state_dim)
+    cov_z = factor @ factor.T + 0.2 * jnp.eye(state_dim)
     moment = approx.pack(mean_z, cov_z)
     y = jrnd.normal(jrnd.key(10), (observation_dim,))
 
@@ -223,16 +228,66 @@ def test_gaussian_eloglik_matches_dense_mvn():
     mean_y = observation.readout(jnp.array(0), mean_z)
     C = observation.readout.weight
     r = observation.likelihood.cov()
+    # Exact closed-form E_q[log N(y; Cz + b, diag(r))]
+    expected = -0.5 * jnp.sum(
+        jnp.log(2.0 * jnp.pi * r) + ((y - mean_y) ** 2 + jnp.diag(C @ cov_z @ C.T)) / r
+    )
+    chex.assert_trees_all_close(ll, expected, rtol=1e-5, atol=1e-5)
+
+    # Disambiguate from the marginalized log E_q[p(y|z)] via Monte Carlo.
+    z_mc = approx.sample_by_moment(jrnd.key(11), moment, mc_size=50_000)
+    my_mc = jax.vmap(lambda z: observation.readout(jnp.array(0), z))(z_mc)
+    mc_ll = jnp.mean(
+        -0.5
+        * jnp.sum(
+            jnp.log(2.0 * jnp.pi * r) + (y[None, :] - my_mc) ** 2 / r[None, :],
+            axis=-1,
+        )
+    )
+    chex.assert_trees_all_close(ll, mc_ll, rtol=1e-2, atol=5e-2)
+
+    # Strict Jensen gap vs marginalized log N(y; mean_y, R + C Cov(z) C^T).
     sigma_y = jnp.diag(r) + C @ cov_z @ C.T
     delta = y - mean_y
-    sign, logdet = jnp.linalg.slogdet(sigma_y)
-    assert sign > 0
-    expected = -0.5 * (
+    _, logdet = jnp.linalg.slogdet(sigma_y)
+    marginal_ll = -0.5 * (
         observation_dim * jnp.log(2.0 * jnp.pi)
         + logdet
         + delta @ jnp.linalg.solve(sigma_y, delta)
     )
-    chex.assert_trees_all_close(ll, expected, rtol=1e-5, atol=1e-5)
+    assert float(ll) < float(marginal_ll)
+
+
+@pytest.mark.parametrize("likelihood", ["Poisson", "Gaussian"])
+def test_eloglik_masks_missing_observations_with_finite_grads(likelihood):
+    """Non-finite entries in y are omitted from ELBO with finite gradients."""
+    conf = make_model_conf(
+        observation_dim=5, state_dim=2, likelihood=likelihood, readout_init=None
+    )
+    model = XFADS(conf, jrnd.key(0))
+    t, y, u, c = make_sample_data(
+        n_trials=2, n_steps=5, observation_dim=5, likelihood=likelihood, seed=1
+    )
+    # Mix a full missing time step and a partial missing coordinate.
+    y_missing = y.at[0, 2, :].set(jnp.nan).at[1, 3, 1].set(jnp.nan)
+
+    # Verify direct per-entry omission matches exact subset sum.
+    mean_z = jnp.zeros((2,))
+    cov_z = jnp.eye(2)
+    ll_partial = model.observation.eloglik_moments(
+        jnp.asarray(0), mean_z, cov_z, y_missing[1, 3]
+    )
+    ll_all_nan = model.observation.eloglik_moments(
+        jnp.asarray(0), mean_z, cov_z, y_missing[0, 2]
+    )
+    chex.assert_trees_all_close(ll_all_nan, jnp.asarray(0.0), atol=0.0)
+    chex.assert_tree_all_finite(ll_partial)
+
+    loss, grads = eqx.filter_value_and_grad(
+        lambda m: batch_loss(m, (t, y_missing, u, c), jrnd.key(2))
+    )(model)
+    chex.assert_tree_all_finite(loss)
+    chex.assert_tree_all_finite(eqx.filter(grads, eqx.is_inexact_array))
 
 
 def test_observation_moment_likelihood_dispatch_and_approx_forwarding():

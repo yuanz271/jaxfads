@@ -14,7 +14,6 @@ import jax
 from jax import Array
 from jax import numpy as jnp
 from jax import random as jrnd
-from jax.scipy.linalg import solve_triangular
 
 from .base import Approx, Observation
 from .constraints import _EPS, _MIN_VARIANCE, constrain_positive, unconstrain_positive
@@ -620,14 +619,19 @@ class Poisson(eqx.Module, strict=True):
     def eloglik_moments(
         self, t: Array, mean: Array, cov: Array, y: Array, readout
     ) -> Array:
-        """Compute analytic Poisson expected log-likelihood from ``(mean, cov)``."""
+        """Compute analytic Poisson expected log-likelihood from ``(mean, cov)``.
+
+        Non-finite entries in ``y`` are treated as missing observations and
+        omitted from the log-likelihood sum.
+        """
+        valid = jnp.isfinite(y)
+        y_safe = jnp.where(valid, y, 0.0)
         eta = readout(t, mean)
         C = readout.weight
         cvc = quadratic_diag(C, cov)
-        loglam = eta + 0.5 * cvc
-        loglam = jnp.minimum(loglam, _MAX_LOGRATE)
+        loglam = jnp.minimum(eta + 0.5 * cvc, _MAX_LOGRATE)
         lam = jnp.exp(loglam)
-        return jnp.sum(y * eta - lam)
+        return jnp.sum(jnp.where(valid, y_safe * eta - lam, 0.0))
 
 
 @register_likelihood("Gaussian")
@@ -751,31 +755,15 @@ class Gaussian(eqx.Module, strict=True):
 
         Notes
         -----
-        Computes the expectation analytically by propagating uncertainty
-        from the latent state through the linear readout:
+        Computes the exact expected log-likelihood analytically for a linear
+        readout ``y | z ~ N(C z + b_t, diag(r))`` under ``z ~ N(m, Σ_z)``:
 
-        E[log p(y|z)] = log N(y; E[Cz], C*Cov(z)*C^T + Σ_obs)
+        ``E_{q(z)}[log p(y | z)] = -½ Σ_i [log(2π r_i) + ((y_i - (C m + b_t)_i)² + (C Σ_z Cᵀ)_{ii}) / r_i]``
 
-        where the observation covariance includes both state uncertainty
-        and observation noise.
-
-        Uses the matrix determinant lemma and Woodbury identity to avoid ever
-        forming the dense ``(observation_dim, observation_dim)`` covariance
-        matrix ``Sigma_y = R + C @ Cov(z) @ C.T``. This matters when
-        ``observation_dim >> latent_dim`` (e.g. a linear readout onto raw,
-        high-dimensional observations): the naive dense form costs
-        ``O(observation_dim**2)`` memory and ``O(observation_dim**3)`` time
-        (a Cholesky factorization) per time step per trial in a batch; the
-        Woodbury form below costs ``O(observation_dim * latent_dim)`` memory
-        and ``O(observation_dim * latent_dim**2 + latent_dim**3)`` time
-        instead.
-
-        The one ``O(observation_dim * latent_dim**2)`` contraction
-        (``C.T @ diag(1/r) @ C``) depends only on the (trainable) readout
-        weight ``C`` and observation noise ``r`` -- not on ``moment``, ``t``,
-        or the batch/time index -- so under ``jax.vmap`` over batch and time
-        it carries no mapped axis and is effectively computed once rather
-        than once per (batch, time) instance.
+        where the uncertainty term ``diag(C Σ_z Cᵀ)`` is computed via
+        :func:`quadratic_diag` without materializing an ``(obs_dim, obs_dim)``
+        covariance matrix. Non-finite entries in ``y`` are treated as missing
+        observations and omitted from the sum.
         """
         mean_z, cov_z = approx.unpack(moment)
         return self.eloglik_moments(t, mean_z, cov_z, y, readout)
@@ -783,35 +771,13 @@ class Gaussian(eqx.Module, strict=True):
     def eloglik_moments(
         self, t: Array, mean: Array, cov: Array, y: Array, readout
     ) -> Array:
-        """Compute analytic Gaussian expected log-likelihood from ``(mean, cov)``."""
+        """Compute exact analytic Gaussian ``E_q[log p(y | z)]`` from ``(mean, cov)``."""
+        valid = jnp.isfinite(y)
+        y_safe = jnp.where(valid, y, 0.0)
         mean_y = readout(t, mean)
         C = readout.weight  # (d, m): d = observation_dim, m = latent_dim
         r = self.cov()  # (d,)
-
-        d = r.shape[-1]
-        m = cov.shape[-1]
-        eye_m = jnp.eye(m, dtype=cov.dtype)
-        delta = y - mean_y  # (d,)
-        r_inv = 1.0 / r  # (d,)
-
-        # Hoistable: depends only on C, r (see Notes above).
-        with jax.default_matmul_precision("highest"):
-            Ct_Rinv = C.T * r_inv[None, :]  # (m, d)
-            K = Ct_Rinv @ C  # (m, m) = C^T R^-1 C
-
-            # Per-(batch,time): whitened Woodbury form I + L_z^T K L_z avoids
-            # inverting Sigma_z + eps * I and cancels log|Sigma_z| algebraically.
-            cov_damped = cov + _EPS * eye_m
-            L_z = jnp.linalg.cholesky(cov_damped)
-            M_w = eye_m + L_z.T @ K @ L_z
-            M_w = 0.5 * (M_w + M_w.T)
-            L_Mw = jnp.linalg.cholesky(M_w)
-
-            v = Ct_Rinv @ delta  # (m,)
-            u = solve_triangular(L_Mw, L_z.T @ v, lower=True)
-            quad = jnp.sum(delta**2 * r_inv) - jnp.sum(u**2)
-
-            logdet = jnp.sum(jnp.log(r)) + 2.0 * jnp.sum(jnp.log(jnp.diag(L_Mw)))
-
-            ll = -0.5 * (d * jnp.log(2.0 * jnp.pi) + logdet + quad)
-        return ll
+        cvc = quadratic_diag(C, cov)  # (d,) = diag(C @ cov @ C.T)
+        sq_err = (y_safe - mean_y) ** 2 + cvc
+        per_dim = -0.5 * (jnp.log(2.0 * jnp.pi * r) + sq_err / r)
+        return jnp.sum(jnp.where(valid, per_dim, 0.0))

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+* **Bug fix (Gaussian ELBO):** Fixed `Gaussian.eloglik_moments` to compute the
+  exact expected log-likelihood `E_q[log p(y | z)]` via `quadratic_diag(C, cov)`
+  rather than the marginalized log-density `log E_q[p(y | z)]`, restoring a
+  valid ELBO and matching `GaussianObservationMstep`.
+* **Bug fix (missing observations):** Masked non-finite entries in `y` inside
+  `Poisson.eloglik_moments` and `Gaussian.eloglik_moments` so missing
+  observations no longer produce `NaN` ELBO or gradients.
+* Fixed `MVN.natural_to_moment` to use the same damped precision `J + _EPS * I`
+  for both `mean` and `cov`, updated `MVN.free_from_kw` to respect the active
+  default float dtype (`jnp.result_type(1.0)`), and fixed `core._bismooth`'s
+  initial `moment_p[0]` to use `nature_prior`.
 * Extracted `EpochHandler` into `jaxfads.training.handlers`, unified config
   registration with `register_model_transformation` and `register_likelihood`,
   and marked `jaxfads.ilqr` as an internal utility.

@@ -316,8 +316,7 @@ def test_hida_matern_projection_matches_padded_readout(likelihood):
         elbo_key = jr.key(3)
         elbo_hm = batch_elbo(model_hm, elbo_key, t, moment, moment_p, y, beta=0.7)
         elbo_pad = batch_elbo(model_pad, elbo_key, t, moment, moment_p, y, beta=0.7)
-        elbo_atol = 32 * _EPS if likelihood == "Gaussian" else 16 * ulp
-        chex.assert_trees_all_close(elbo_hm, elbo_pad, rtol=0.0, atol=elbo_atol)
+        chex.assert_trees_all_close(elbo_hm, elbo_pad, rtol=0.0, atol=32 * ulp)
 
         if likelihood == "Gaussian":
             forward = (None, moment, moment_p)

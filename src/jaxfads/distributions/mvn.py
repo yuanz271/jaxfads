@@ -326,8 +326,11 @@ class MVN(Approx):
 
         if self._layout.is_full:
             J = J_or_j
-            mean = jnp.linalg.solve(J, h)
-            cov = _damping_inv(J)
+            eye = jnp.eye(self._layout.dim, dtype=J.dtype)
+            J_damped = J + _EPS * eye
+            sol = jnp.linalg.solve(J_damped, jnp.concatenate((h[:, None], eye), axis=1))
+            mean = sol[:, 0]
+            cov = sol[:, 1:]
             return self.pack(mean, cov)
 
         j = J_or_j
@@ -490,8 +493,9 @@ class MVN(Approx):
         Creates free-form parameters for ``N(loc, diag(scale))``.
         """
         d = self._layout.dim
-        loc_arr = jnp.broadcast_to(jnp.asarray(loc, dtype=jnp.float32), (d,))
-        diag = jnp.broadcast_to(jnp.asarray(scale, dtype=jnp.float32), (d,))
+        dtype = jnp.result_type(1.0)
+        loc_arr = jnp.broadcast_to(jnp.asarray(loc, dtype=dtype), (d,))
+        diag = jnp.broadcast_to(jnp.asarray(scale, dtype=dtype), (d,))
         diag = jnp.maximum(diag, _EPS)
 
         if self._layout.is_full:

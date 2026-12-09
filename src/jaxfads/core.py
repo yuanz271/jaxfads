@@ -518,6 +518,6 @@ def _bismooth(
     # expectation should be under smoothing distribution
     keys = jrnd.split(key, jnp.size(moment_s, 0))
     moment_p = jax.vmap(expected_moment_forward)(keys, moment_s, u, c)
-    moment_p = jnp.vstack((moment_s[0], moment_p[:-1]))
+    moment_p = jnp.vstack((approx.natural_to_moment(nature_prior), moment_p[:-1]))
 
     return nature_s, moment_s, moment_p
