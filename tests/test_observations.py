@@ -229,8 +229,10 @@ def test_gaussian_eloglik_matches_expected_log_prob():
     C = observation.readout.weight
     r = observation.likelihood.cov()
     # Exact closed-form E_q[log N(y; Cz + b, diag(r))]
+    with jax.default_matmul_precision("highest"):
+        dense_diag = jnp.diag(C @ cov_z @ C.T)
     expected = -0.5 * jnp.sum(
-        jnp.log(2.0 * jnp.pi * r) + ((y - mean_y) ** 2 + jnp.diag(C @ cov_z @ C.T)) / r
+        jnp.log(2.0 * jnp.pi * r) + ((y - mean_y) ** 2 + dense_diag) / r
     )
     chex.assert_trees_all_close(ll, expected, rtol=1e-5, atol=1e-5)
 

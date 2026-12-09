@@ -368,7 +368,8 @@ def test_gaussian_observation_stat_matches_dense_diag(
 
     mean_y = jax.vmap(jax.vmap(model.observation.readout))(t, mean_z)
     C = model.observation.readout.weight
-    dense_var = jax.vmap(jax.vmap(lambda cov: jnp.diag(C @ cov @ C.T)))(cov_z)
+    with jax.default_matmul_precision("highest"):
+        dense_var = jax.vmap(jax.vmap(lambda cov: jnp.diag(C @ cov @ C.T)))(cov_z)
     expected = (y - mean_y) ** 2 + dense_var
     chex.assert_trees_all_close(stat, expected, rtol=1e-5, atol=1e-5)
 
