@@ -1,6 +1,4 @@
-import chex
 import equinox as eqx
-import jax
 import pytest
 from conftest import make_model_conf, make_sample_data
 from jax import Array
@@ -44,15 +42,7 @@ def test_constructor(tmp_path):
     path = tmp_path / "model.zip"
     XFADS.save(model, path)
     loaded_model = XFADS.load(path)
-    assert loaded_model.conf == model.conf
-    assert type(loaded_model.approx) is type(model.approx)
-    assert type(loaded_model.integrator) is type(model.integrator)
-    chex.assert_trees_all_close(
-        jax.tree.leaves(eqx.filter(loaded_model, eqx.is_array)),
-        jax.tree.leaves(eqx.filter(model, eqx.is_array)),
-        rtol=0.0,
-        atol=0.0,
-    )
+    assert eqx.tree_equal(model, loaded_model)
 
 
 def test_top_level_dims_override_subconfig_dims():

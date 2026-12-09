@@ -23,10 +23,10 @@ analytic expected log-likelihood that currently relies on MVN-specific helpers
 (`approx.unpack(moment)`). As a result, it supports only the `MVN` latent
 approximation.
 
-For constructor-time fail-fast errors, `XFADS` injects `obs_conf._approx_name`
-into the observation config; `GLM.__init__` validates this field.
-If you construct `GLM` directly (outside `XFADS`), you must set
-`conf._approx_name="MVN"` to bypass the injection step.
+For constructor-time fail-fast errors, `XFADS` calls
+`observation.validate_approx(self.approx)` (default no-op on `Observation`;
+`GLM` requires `MVN`). Direct callers constructing `GLM` outside `XFADS` do not
+need any private config keys.
 
 ### Subclass Registration
 
@@ -275,6 +275,7 @@ matrix of shape `(D, D)` (diagonal in value).
 | `is_diagonal` | Read-only `bool`; `True` for diagonal EF layout (`rank == 0`). |
 | `pack(mean, cov) → moment` | Convert `(E[z], Cov(z))` into moment parameters `E[T(z)]`. |
 | `unpack(moment) → (mean, cov)` | Extract `(E[z], Cov(z))` from moment parameters. |
+| `cov_to_free(cov) → free` | Encode zero-mean covariance `cov` into free-form parameters. |
 
 ## Observation Likelihoods vs Latent Approximations
 

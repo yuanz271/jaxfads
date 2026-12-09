@@ -27,7 +27,7 @@ from . import (  # noqa: F401 — side-effect registers subclasses
     integrators,
     observations,
 )
-from .base import Approx, Dynamics, Encoder, Integrator, Observation
+from .base import Approx, Dynamics, Encoder, Integrator, MomentUnpackable, Observation
 from .core import Mode
 from .logging import get_logger
 from .nn import DataMasker
@@ -213,15 +213,13 @@ class XFADS(ConfModule):
                 "state_dim": self.conf.state_dim,
                 "latent_dim": self.dynamics.latent_dim(),
                 "observation_dim": self.conf.observation_dim,
-                # Fail-fast validation for observation models that rely on
-                # Approx-specific helpers.
-                "_approx_name": self.conf.approx,
             },
         )
 
         key, ky = jrnd.split(key)
         observation_model_cls = Observation.get_subclass(obs_conf.model)
         self.observation = observation_model_cls(obs_conf, key=ky)
+        self.observation.validate_approx(self.approx)
         if (
             type(self.dynamics).state_to_latent is not Dynamics.state_to_latent
             and not self.observation.supports_moment_likelihood
@@ -274,6 +272,10 @@ class XFADS(ConfModule):
     ) -> tuple[Array, Array]:
         """Unpack state-space ``moment`` and transform to latent ``(mean, cov)``."""
         target_approx = self.approx if approx is None else approx
+        if not isinstance(target_approx, MomentUnpackable):
+            raise NotImplementedError(
+                f"{type(target_approx).__name__} does not support unpack(moment) -> (mean, cov)."
+            )
         unpack = target_approx.unpack
         for _ in range(moment.ndim - 1):
             unpack = vmap(unpack)
@@ -508,7 +510,7 @@ class XFADS(ConfModule):
                 smooth_batch = vmap(partial(core.smooth, self))
                 return smooth_batch(keys, t, a, b, u, c)
             case Mode.NOFILT:
-                if not hasattr(approx, "pack"):
+                if not isinstance(approx, MomentUnpackable):
                     raise NotImplementedError(
                         "NOFILT mode currently requires an Approx with pack() "
                         "(e.g. MVN)."

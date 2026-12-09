@@ -193,6 +193,23 @@ class MVN(Approx):
         self._ut_alpha = ut_alpha
         self._ut_kappa = ut_kappa
 
+    def _identity_key(self) -> tuple:
+        return (
+            self._layout,
+            self._rank,
+            self._use_sigma_points,
+            self._ut_alpha,
+            self._ut_kappa,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            type(self) is type(other) and self._identity_key() == other._identity_key()
+        )
+
+    def __hash__(self) -> int:
+        return hash((type(self), self._identity_key()))
+
     # ---------------------------------------------------------------------
     # properties & sizes
     # ---------------------------------------------------------------------
@@ -324,7 +341,6 @@ class MVN(Approx):
         mean, cov = self.unpack(moment)
 
         if self._layout.is_full:
-            cov = cov + _EPS * jnp.eye(self._layout.dim, dtype=cov.dtype)
             J = _damping_inv(cov)
             h = J @ mean
             return jnp.concatenate((h, J.ravel()))
@@ -448,7 +464,6 @@ class MVN(Approx):
         mean, cov = self.unpack(moment)
 
         if self._layout.is_full:
-            cov = cov + _EPS * jnp.eye(self._layout.dim, dtype=cov.dtype)
             chol = jnp.linalg.cholesky(cov)
             return MVNParam(loc=mean, chol=chol)
 
@@ -456,6 +471,12 @@ class MVN(Approx):
         var = jnp.maximum(var, _EPS)
         chol_diag = jnp.sqrt(var)
         return MVNParam(loc=mean, chol=jnp.diag(chol_diag))
+
+    def cov_to_free(self, cov: Array) -> Array:
+        """Encode a zero-mean covariance matrix ``cov`` into free-form parameters."""
+        d = cov.shape[-1]
+        moment = self.pack(jnp.zeros(d, dtype=cov.dtype), cov)
+        return self.canon_to_free(self.moment_to_canon(moment))
 
     # ---------------------------------------------------------------------
     # initialization

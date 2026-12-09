@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* Added value `__eq__`/`__hash__` to `MVN` and `Integrator` subclasses (so
+  `eqx.tree_equal` works on saved/loaded `XFADS` models), added
+  `MVN.cov_to_free(cov)`, removed redundant intermediate `_EPS` damping in
+  `MVN.moment_to_natural` and `MVN.moment_to_canon`, added
+  `base.MomentUnpackable`, and replaced private `obs_conf._approx_name`
+  injection with `Observation.validate_approx(approx)`.
 * Fixed `core._site_filter` (used by `filter`, `smooth`, and `causal`) and
   `core.nofilt` so `moment_p[0]` is the initial-state prior `p(z_1)` rather
   than the `t=1` posterior, restoring the `KL(q(z_1) || p(z_1))` term in the

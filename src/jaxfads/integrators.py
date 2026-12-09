@@ -26,6 +26,12 @@ class Euler(Integrator):
             raise ValueError("Euler requires dyn_conf.dt.")
         self.dt = float(conf.dt)
 
+    def __eq__(self, other: object) -> bool:
+        return type(self) is type(other) and self.dt == other.dt
+
+    def __hash__(self) -> int:
+        return hash((type(self), self.dt))
+
     def step(
         self,
         z: Array,
@@ -47,6 +53,12 @@ class RK4(Integrator):
         if not _has_attr(conf, "dt"):
             raise ValueError("RK4 requires dyn_conf.dt.")
         self.dt = float(conf.dt)
+
+    def __eq__(self, other: object) -> bool:
+        return type(self) is type(other) and self.dt == other.dt
+
+    def __hash__(self) -> int:
+        return hash((type(self), self.dt))
 
     def step(
         self,
@@ -70,6 +82,12 @@ class Identity(Integrator):
 
     def __init__(self, conf):
         del conf
+
+    def __eq__(self, other: object) -> bool:
+        return type(self) is type(other)
+
+    def __hash__(self) -> int:
+        return hash(type(self))
 
     def step(
         self,

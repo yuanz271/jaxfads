@@ -20,7 +20,6 @@ def _poisson_conf(latent_dim: int, observation_dim: int, *, n_steps: int = 0):
         "n_steps": n_steps,
         "norm_readout": False,
         "likelihood": "Poisson",
-        "_approx_name": "MVN",
         # Default readout initializer is "fa".
     })
 
@@ -34,7 +33,6 @@ def _gaussian_conf(latent_dim: int, observation_dim: int, *, n_steps: int = 0):
         "n_steps": n_steps,
         "norm_readout": False,
         "likelihood": "Gaussian",
-        "_approx_name": "MVN",
         # Default readout initializer is "fa".
     })
 
@@ -294,3 +292,6 @@ def test_observation_moment_likelihood_dispatch_and_approx_forwarding():
     mean_u, cov_u = approx_diag.unpack(moment_diag)
     ll_direct = model_glm.observation.eloglik_moments(jnp.asarray(0), mean_u, cov_u, y)
     chex.assert_trees_all_close(ll_via_model, ll_direct, rtol=0.0, atol=1e-6)
+
+    with pytest.raises(NotImplementedError, match="supports only MVN"):
+        model_glm.observation.validate_approx(object())  # type: ignore[arg-type]

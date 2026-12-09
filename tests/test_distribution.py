@@ -264,3 +264,11 @@ def test_mvn_layout_properties(rank, expected_full, expected_diag):
     assert mvn.rank == rank
     assert mvn.is_full is expected_full
     assert mvn.is_diagonal is expected_diag
+    assert mvn == MVN(dim=5, rank=rank)
+    assert hash(mvn) == hash(MVN(dim=5, rank=rank))
+    assert mvn != MVN(dim=5, rank=0 if rank > 0 else 5)
+
+    cov = _random_cov(jrnd.key(99), 5, rank)
+    free = mvn.cov_to_free(cov)
+    _, cov_rec = mvn.unpack(mvn.canon_to_moment(mvn.free_to_canon(free)))
+    chex.assert_trees_all_close(cov_rec, cov, atol=1e-4)

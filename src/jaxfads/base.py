@@ -9,7 +9,7 @@ in their respective modules.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Protocol, runtime_checkable
 
 from gearax.mixin import SubclassRegistryMixin
 from gearax.modules import ConfModule
@@ -349,6 +349,15 @@ class Approx(SubclassRegistryMixin, ABC):
         ...
 
 
+@runtime_checkable
+class MomentUnpackable(Protocol):
+    """Protocol for approximations exposing Gaussian ``(mean, cov)`` pack/unpack."""
+
+    def pack(self, mean: Array, cov: Array) -> Array: ...
+
+    def unpack(self, moment: Array) -> tuple[Array, Array]: ...
+
+
 class Dynamics(SubclassRegistryMixin, ConfModule):  # pyright: ignore[reportImplicitAbstractClass]
     """
     Abstract base class for latent-state dynamics modules in XFADS.
@@ -483,6 +492,10 @@ class Observation(SubclassRegistryMixin, ConfModule):
             f"{type(self).__name__} does not implement eloglik_moments(t, mean, cov, y)."
         )
 
+    def validate_approx(self, approx: Approx) -> None:
+        """Validate compatibility with the configured posterior approximation."""
+        del approx
+
     @abstractmethod
     def initialize(self, t: Array, y: Array, u: Array, c: Array) -> Observation:
         """
@@ -522,5 +535,6 @@ __all__ = [
     "Dynamics",
     "Encoder",
     "Integrator",
+    "MomentUnpackable",
     "Observation",
 ]

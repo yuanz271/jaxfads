@@ -127,17 +127,12 @@ class MVNNoiseMstep:
         d = q_hat.shape[-1]
         prior = self.q_scale * jnp.eye(d, dtype=q_hat.dtype)
         cov = (q_hat + self.q_prior_fraction * prior) / (1.0 + self.q_prior_fraction)
-        _, current_cov = approx.unpack(
-            approx.canon_to_moment(approx.free_to_canon(model.noise))
-        )
-        cov = _ema(current_cov, cov, self.update_rate)
+        cov = _ema(q, cov, self.update_rate)
         if approx.is_diagonal:
             cov = jnp.diag(jnp.maximum(jnp.diagonal(cov), _EPS))
         else:
             cov = _project_psd(cov, _EPS)
-        free = approx.canon_to_free(
-            approx.moment_to_canon(approx.pack(jnp.zeros(d, dtype=cov.dtype), cov))
-        )
+        free = approx.cov_to_free(cov)
         return eqx.tree_at(lambda leaf: leaf.noise, model, free)
 
     def frozen_paths(self, model) -> list[str]:

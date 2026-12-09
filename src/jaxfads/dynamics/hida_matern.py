@@ -195,12 +195,6 @@ def _assemble_system(
     return Af, Qf, Q0
 
 
-def _cov_to_free(approx: MVN, cov: Array) -> Array:
-    d = cov.shape[-1]
-    moment = approx.pack(jnp.zeros(d, dtype=cov.dtype), cov)
-    return approx.canon_to_free(approx.moment_to_canon(moment))
-
-
 class HidaMatern(Dynamics):
     """Fixed discrete-time Hida–Matérn GP-LDS prior with state-to-latent selection.
 
@@ -298,7 +292,7 @@ class HidaMatern(Dynamics):
                 "requires full-covariance MVN (rank >= 1), not diagonal rank=0."
             )
         Q0, Qf = self.prior_and_noise_cov()
-        return _cov_to_free(approx, Q0), _cov_to_free(approx, Qf)
+        return approx.cov_to_free(Q0), approx.cov_to_free(Qf)
 
     def frozen_paths(self) -> list[str]:
         """Fixed transition matrix leaf path relative to this dynamics module."""
