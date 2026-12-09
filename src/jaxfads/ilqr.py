@@ -1,9 +1,11 @@
 """
-Iterative Linear Quadratic Regulator (iLQR) for trajectory optimization.
+Internal iterative Linear Quadratic Regulator (iLQR) utility for trajectory
+optimization.
 
-This module implements iLQR, an iterative algorithm for solving nonlinear
-optimal control problems by repeatedly linearizing dynamics and solving
-the resulting LQR subproblems.
+This module is an internal/non-public utility (not part of the public
+``jaxfads`` API). It implements iLQR, an iterative algorithm for solving
+nonlinear optimal control problems by repeatedly linearizing dynamics and
+solving the resulting LQR subproblems.
 
 Notes
 -----
@@ -200,7 +202,7 @@ def backward_pass(
             return k_t, K_t
 
         def failed(vals):
-            damping, k_t, K_t = vals
+            _damping, k_t, K_t = vals
             return jnp.logical_or(jnp.any(jnp.isnan(k_t)), jnp.any(jnp.isnan(K_t)))
 
         def damp(vals):
@@ -368,7 +370,7 @@ def ilqr(x0, u, c, target, Q, R, f, Df, max_iter=100, tol=1e-6, verbose=False):
     cost = cost_function(x_optimal, u_optimal, target, Q, R)
 
     def not_converged(carry):
-        i, converge, success, cost, x_optimal, u_optimal = carry
+        i, converge, _success, _cost, _x_optimal, _u_optimal = carry
         return jnp.logical_and(i < max_iter, jnp.logical_not(converge))
 
     def do_iteration(carry):
@@ -420,6 +422,6 @@ def ilqr(x0, u, c, target, Q, R, f, Df, max_iter=100, tol=1e-6, verbose=False):
         not_converged, do_iteration, (0, False, False, cost, x_optimal, u_optimal)
     )
 
-    i, converge, success, cost, x_optimal, u_optimal = carry
+    _i, _converge, success, _cost, x_optimal, u_optimal = carry
 
     return u_optimal, x_optimal, success
