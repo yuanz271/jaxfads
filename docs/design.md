@@ -199,33 +199,41 @@ alpha = _free_to_natural(encoder(y))
   `z` with shape `(D,)` and transition noise parameters `noise` (flat array; use
   `jnp.array([])` if unused). It returns **moment parameters** (expected
   sufficient statistics) `E[T(z_t) | z_{t-1}]` in a flat vector form.
-- Monte Carlo averaging across samples of `z_{t-1}` is handled outside the
-  distribution (in `core.expected_predictive_moment`) via `jax.vmap` +
-  `jnp.mean`.
-- Encoder outputs remain flat arrays (natural parameter updates for additive
-  filtering). They pass through `moment_to_canon` → `free_to_canon` →
-  `canon_to_moment` → `moment_to_natural` to convert from unconstrained flat to
-  valid natural parameters.
+- Point-set averaging across propagated points of `z_{t-1}` is handled outside
+  the distribution (in `core.expected_predictive_moment` /
+  `core._average_predictive_moment`) via weighted averaging over
+  `approx.transition_points`.
+- Encoder outputs remain flat arrays in the approximation's encoder free-form
+  space and are converted directly via `approx.free_to_natural(free_flat)`.
+  For `MVN`, `free_to_natural` maps `[h, d_free, L]` to
+  `[h, diag(softplus(d_free)) + L Lᵀ]` (or `[h, softplus(d_free)]` when
+  `rank=0`).
 - Encoders are `Approx`-agnostic: they only need the flat parameter-vector
-  length (`param_size`) to size their output layers. `XFADS` injects
-  `param_size` into `enc_conf` when constructing the encoders.
+  lengths (`param_size` for `BetaEncoder` inputs and `free_size` for
+  `AlphaEncoder` / `BetaEncoder` outputs). `XFADS` injects both `param_size`
+  and `free_size` into `enc_conf` when constructing the encoders.
 
 ## MVN Subclass
 
-`MVN(dim, rank)` implements a multivariate normal exponential family where
-`rank` controls the encoder precision structure and the internal EF layout:
+`MVN(dim, rank, *, use_sigma_points=True, ut_alpha=1.0, ut_kappa=0.0)`
+implements a multivariate normal exponential family where `rank` controls the
+encoder precision structure and the internal EF layout:
 
-### MVNParam NamedTuple
+### Canon (`MVNParam`) vs Free-Form Layout
 
 ```python
 class MVNParam(NamedTuple):
     loc: Array   # (D,)
-    chol: Array  # (D, D) lower-triangular Cholesky factor
+    chol: Array  # (D, D) lower-triangular covariance Cholesky factor
 ```
 
-Both canon and free-form use `MVNParam`. The difference:
-- **Canon**: `chol` has positive diagonal entries.
-- **Free-form**: `chol` has unconstrained diagonal entries.
+- **Canon** is an `MVNParam(loc, chol)` pytree where `chol` is the
+  lower-triangular **covariance** Cholesky factor with positive diagonal entries.
+- **Free-form** is a **flat `Array`** (`[loc, prec_chol_free_flat]` for
+  `rank > 0` or `[loc, prec_diag_free]` for `rank == 0`) parameterizing the
+  **precision** Cholesky factor with unconstrained diagonal entries;
+  `free_to_canon` constrains the diagonal via softplus and inverts to recover
+  covariance `chol`.
 
 ### Flat layouts
 
@@ -284,7 +292,7 @@ The codebase has two distinct distribution concerns:
 | Concern | Class | Requirements | Constraint |
 |---------|-------|-------------|------------|
 | **Latent posterior** | `Approx` | Natural/moment parameterization, KL, sampling, predict | Must be exponential family |
-| **Observation likelihood** | `Likelihood` | `eloglik(z, y)` | None — can be any distribution |
+| **Observation likelihood** | `Likelihood` | `eloglik`, `eloglik_moments`, `link`, `link_weight` | None — can be any distribution |
 
 These are fundamentally different:
 
@@ -301,10 +309,11 @@ These are fundamentally different:
 The `approx` parameter enables subclasses to choose their evaluation
 strategy:
 
-- **Analytical** (e.g. Gaussian likelihood + Gaussian posterior):
-  extract posterior moments via `approx` for closed-form
-  `E_q[log p(y | z)]` — lower variance, more efficient.
-- **Monte Carlo** (e.g. Poisson, or any complex likelihood):
+- **Analytical** (both built-in `Gaussian` and `Poisson` GLM likelihoods with
+  Gaussian posteriors): compute closed-form `E_q[log p(y | f)]` from latent
+  moments `(mean, cov)` — exact, zero Monte Carlo variance, and `O(D_obs K^2)`
+  via `quadratic_diag(C, cov)`.
+- **Monte Carlo** (custom non-conjugate or neural observation models):
   use `approx.sample_by_moment` to draw samples and average
   `log p(y | z)`.
 

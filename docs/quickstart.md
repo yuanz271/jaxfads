@@ -21,8 +21,8 @@ conf = OmegaConf.create(
         "mode": "smooth",  # "filter" | "smooth" | "causal" | "nofilt"
         "state_dim": 4,
         "observation_dim": 10,
-        "n_steps": 100,
         "seed": 0,
+        "dropout": 0.0,
         "mc_size": 4,
         "approx": "MVN",
         "approx_kwargs": {},  # rank defaults to state_dim (full); use {"rank": r} for low-rank

@@ -2,7 +2,7 @@
 
 A JAX-based implementation of [XFADS](https://github.com/catniplab/xfads) for variational Bayesian state-space modeling with exponential family approximations. It pairs expressive neural parameterizations with efficient filtering and smoothing routines, enabling scalable inference on high-dimensional time series across CPU, GPU, and TPU.
 
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://opensource.org/licenses/MIT)
 
 ## Table of Contents
@@ -20,7 +20,7 @@ pip install git+https://github.com/yuanz271/jaxfads.git
 
 All dependencies—including `gearax` (pinned to a specific commit)—are resolved automatically.
 
-> **GPU/TPU users:** install the appropriate `jax[cuda]` or `jax[tpu]` variant *before* installing jaxfads. See the [JAX installation guide](https://jax.readthedocs.io/en/latest/installation.html).
+> **GPU/TPU users:** install one of the optional CUDA extras (`jaxfads[cuda12]` or `jaxfads[cuda13]`, matching your CUDA toolkit) or install the appropriate `jax[tpu]` variant *before* installing jaxfads. See the [JAX installation guide](https://jax.readthedocs.io/en/latest/installation.html).
 
 ## Documentation
 

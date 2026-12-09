@@ -45,6 +45,7 @@ Pass a `DictConfig` (or plain dict) as `conf`. Missing keys are filled from
 | `max_epoch` | `50` | Number of training epochs (always run in full unless a callback stops early) |
 | `batch_size` | `1` | Mini-batch size (must be divisible by device count) |
 | `seed` | `0` | Random seed for shuffling |
+| `kl_warmup_steps` | `0` | Linear KL weight ($\beta: 0 \to 1$) warm-up steps (`0` disables warm-up, i.e. $\beta = 1$) |
 | `model_transformations` | R/Q built-ins | Ordered transform specifications; default entries are `gaussian_observation` and `mvn_noise` |
 | `freeze_paths` | `[]` | Optional list of dot-separated model attribute paths to freeze (e.g. `["noise"]`) |
 
@@ -283,50 +284,65 @@ extension and does not override configured built-ins.
 ### Gaussian observation-noise update
 
 For a Gaussian-likelihood model, `GaussianObservationMstep` updates only the
-diagonal observation covariance `R`. For posterior mean and covariance from
-`moment`, readout `C`, and observations `y`, it computes:
+diagonal observation covariance `R`. Using the latent-space posterior mean and
+covariance `(mean_f, cov_f) = model.latent_moments(moment)`, readout `C`, and
+finite observations `y`, it computes:
 
 $$
 R_d = \operatorname{mean}_{n,t}
 \left[
-(y_{n,t,d} - E[Cz_{n,t}]_d)^2
-+ \operatorname{diag}\left(C\operatorname{Cov}(z_{n,t})C^\mathsf{T}\right)_d
+(y_{n,t,d} - \mathbb{E}[C f_{n,t} + b_t]_d)^2
++ \operatorname{diag}\!\left(C\operatorname{Cov}(f_{n,t})C^\mathsf{T}\right)_d
 \right].
 $$
 
-The transform replaces `observation.likelihood.unconstrained_cov` and
-declares that root-relative path frozen from optimizer updates. It is a no-op
-for likelihood models without a Gaussian covariance parameter. During every
-minibatch's existing pre-optimizer ELBO forward pass, it derives the statistic
-from the same posterior moments and applies it after the optimizer, without an
-extra inference pass.
+This is the exact closed-form M-step for the Gaussian expected log-likelihood
+$\mathbb{E}_q[\log p(y \mid f)]$. The transform replaces
+`observation.likelihood.unconstrained_cov` and declares that root-relative path
+frozen from optimizer updates. It is a no-op for likelihood models without a
+Gaussian covariance parameter. During every minibatch's existing pre-optimizer
+ELBO forward pass, it derives the statistic from the same posterior moments and
+applies it after the optimizer, without an extra inference pass.
 
 ### MVN process-noise update
 
 The transition/process-noise covariance `Q` (`model.noise`) is controlled by
 an ordered serializable transform specification. Include a `mvn_noise` entry
 with `q_scale` and `q_prior_fraction`; the trainer resolves it before freeze-mask
-and optimizer-state creation. Its initializer sets:
+and optimizer-state creation. Its initializer sets the isotropic prior center:
 
 $$
-Q_0 = Q_{\mathrm{init}} = q_{\mathrm{scale}} I.
+Q_{\mathrm{prior}} = Q_{\mathrm{init}} = q_{\mathrm{scale}} I.
 $$
 
 On each transform call, it reconstructs the noise-free predictive covariance
-for the current MVN representation by subtracting the Q that produced the
+for the current MVN representation by subtracting the `Q` that produced the
 predictive output:
 
 $$
-P_f = P_{\mathrm{pred}} - Q.
+P_{f,t} = P_{\mathrm{pred},t} - Q.
 $$
 
-Using posterior covariance, noise-free predictive covariance, and transition
-mean residuals, it forms the residual covariance estimate $\widehat Q$ and
-applies:
+Using posterior moments $(m_t, P_t)$ and noise-free predictive moments
+$(m_{f,t}, P_{f,t})$ for $t \ge 2$, it forms the residual covariance estimate:
+
+$$
+\widehat Q
+= \operatorname{mean}_{n,\,t \ge 2}
+\Big[
+(m_{n,t} - m_{f,n,t})(m_{n,t} - m_{f,n,t})^\mathsf{T}
++ P_{n,t}
++ P_{f,n,t}
+\Big],
+$$
+
+(a lag-1 mean-field upper bound that omits the unstored cross-covariance
+$\operatorname{Cov}_q(z_t, f(z_{t-1}))$), and shrinks it toward
+$Q_{\mathrm{prior}}$:
 
 $$
 Q_{\mathrm{new}}
-= \frac{\widehat Q + \alpha Q_0}{1 + \alpha},
+= \frac{\widehat Q + \alpha Q_{\mathrm{prior}}}{1 + \alpha},
 \qquad
 \alpha = \texttt{q\_prior\_fraction}.
 $$
@@ -382,7 +398,7 @@ estimate and applies the configured Q prior:
 
 $$
 Q_{\mathrm{target}}
-= \frac{\widehat Q + \alpha Q_0}{1+\alpha},
+= \frac{\widehat Q + \alpha Q_{\mathrm{prior}}}{1+\alpha},
 \qquad
 \alpha=\texttt{q\_prior\_fraction},
 $$

@@ -26,10 +26,10 @@ where `m_θ` is a neural network and `Q_θ` is learnable state noise.
 ## Exponential Family Formulation
 
 The dynamics are written in exponential family form with sufficient
-statistics `T(z) = [z, -½ zzᵀ]`:
+statistics $T(z) = [z,\, -\tfrac{1}{2} z z^\top]$:
 
-- **Natural parameters** (Eq 3): `λ_θ(z_{t-1}) = [Q⁻¹ m_θ(z_{t-1}), -½ Q⁻¹]`
-- **Moment parameters** (Eq 4): `μ_θ(z_{t-1}) = [m_θ(z_{t-1}), -½(m_θ m_θᵀ + Q)]`
+- **Natural parameters** (Eq. 3): $\lambda_\theta(z_{t-1}) = [Q^{-1} m_\theta(z_{t-1}),\, Q^{-1}]$, so that $\lambda_\theta^\top T(z) = m_\theta^\top Q^{-1} z - \tfrac{1}{2} z^\top Q^{-1} z$.
+- **Moment parameters** (Eq. 4): $\mu_\theta(z_{t-1}) = [m_\theta(z_{t-1}),\, -\tfrac{1}{2}(m_\theta m_\theta^\top + Q)]$.
 
 ## Variational Approximation
 
@@ -179,14 +179,13 @@ p(ỹ_t | z_t) ∝ exp(λ̃_ϕ(y_{t:T})^T T(z_t))
 Then filtered marginals approximate smoothed marginals:
 `π(z_t) ≈ p(z_t | y_{1:T})`.
 
-This yields the approximate ELBO (Eq 17):
+This yields the approximate ELBO (Eq. 17):
 
-```
-L̂(π) = Σ_t [ E_{π_t}[log p(y_t | z_t)] - KL(π(z_t) || π̄(z_t)) ]
-```
+$$
+\widehat{\mathcal{L}}(\pi) = \sum_{t=1}^T \Big[\,\mathbb{E}_{\pi_t}[\log p(y_t \mid z_t)] - \operatorname{KL}\!\big(\pi(z_t) \parallel \bar{\pi}(z_t)\big)\,\Big],
+$$
 
-The KL is between the posterior and one-step predictive — both Gaussian
-— so it's analytic.
+where $\bar{\pi}(z_1) = p(z_1)$ is the initial-state prior (`model.prior_natural()`) and $\bar{\pi}(z_t)$ for $t \ge 2$ is the one-step predictive distribution. Both $\pi(z_t)$ and $\bar{\pi}(z_t)$ are Gaussian, so the KL term is analytic; in code, `batch_loss` minimizes the per-step mean `-jnp.mean(batch_elbo(...))` across batch and time.
 
 ## Encoder Architecture (Eqs 18-21)
 
@@ -198,13 +197,15 @@ The pseudo-observation parameters decompose into two additive components:
 
 Code indexing convention:
 - The implementation uses a beta tensor `b_t` at step `t` that corresponds to
-  paper `β_{t+1}`. This is an indexing convention, not by itself an algorithmic
-  mismatch.
+  paper `β_{t+1}`. In `BetaEncoder.__call__`, the reverse GRU steps over `a`
+  inclusive of `a[t]` (`hs[t] = GRU(a[t], hs[t+1])`), so `b[t]` summarizes
+  `a[t:T]` (with `b[T-1]` nonzero). This remains a valid variational site
+  parameterization for smoothing and causal reconstruction.
 
 - **Alpha (local encoder)**: `α_t = NN(y_t)` — feedforward, captures
   instantaneous information from current observation
-- **Beta (backward encoder)**: `β_t = S2S(β_{t+1}, α_t)` — GRU running
-  backward in time over alpha outputs, captures future information
+- **Beta (backward encoder)**: `b_t = GRU(α_t, h_{t+1})` — GRU running
+  backward in time over alpha outputs, captures future (and current) context
 
 **Low-rank structure** (Eq 19, optional in this codebase): With
 `MVN(dim, rank=r)` where `r < dim`, encoders emit compact low-rank updates:
@@ -305,8 +306,8 @@ while not converged:
     # Forward pass: variational filtering (Algorithm 2)
     z_{1:T}, m_{1:T}, m̄_{1:T}, Υ_{1:T} = filter(k_{1:T}, K_{1:T})
 
-    # ELBO
-    L̂ = Σ_t [ (1/S) Σ_s log p(y_t | z^s_t) - KL(π_t || π̄_t) ]
+    # ELBO (built-in Gaussian and Poisson GLM likelihoods evaluate E_{π_t}[log p(y_t | z_t)] analytically)
+    L̂ = Σ_t [ E_{π_t}[log p(y_t | z_t)] - KL(π_t || π̄_t) ]
 
     # Gradient step on all parameters
     (ϕ, θ, ψ) ← (ϕ, θ, ψ) - ∇L̂
