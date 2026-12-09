@@ -12,6 +12,7 @@ from jax import numpy as jnp
 from ..constraints import _EPS, _MIN_VARIANCE, unconstrain_positive
 from ..distributions.mvn import MVN
 from ..observations import quadratic_diag
+from .transforms import register_model_transformation
 
 
 def _validate_update_rate(update_rate: float) -> float:
@@ -37,6 +38,7 @@ def gaussian_observation_stat(t, y, mean, cov, readout):
     return residual_sq + propagated_var
 
 
+@register_model_transformation("gaussian_observation")
 @dataclass(frozen=True)
 class GaussianObservationMstep:
     """Update diagonal Gaussian observation covariance from posterior moments."""
@@ -82,6 +84,7 @@ class GaussianObservationMstep:
         return ["observation.likelihood.unconstrained_cov"]
 
 
+@register_model_transformation("mvn_noise")
 @dataclass(frozen=True)
 class MVNNoiseMstep:
     """Apply an isotropic Q prior and update Q from predictive moments."""

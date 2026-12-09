@@ -9,7 +9,13 @@ from jaxfads import XFADS
 from jaxfads.base import Observation
 from jaxfads.constraints import _EPS
 from jaxfads.distributions import MVN
-from jaxfads.observations import GLM, Gaussian, quadratic_diag
+from jaxfads.observations import (
+    _LIKELIHOODS,
+    GLM,
+    Gaussian,
+    quadratic_diag,
+    register_likelihood,
+)
 
 
 def _poisson_conf(latent_dim: int, observation_dim: int, *, n_steps: int = 0):
@@ -295,3 +301,40 @@ def test_observation_moment_likelihood_dispatch_and_approx_forwarding():
 
     with pytest.raises(NotImplementedError, match="supports only MVN"):
         model_glm.observation.validate_approx(object())  # type: ignore[arg-type]
+
+
+def test_register_likelihood_enables_custom_glm_likelihood(monkeypatch):
+    """Custom likelihoods registered via register_likelihood resolve in GLM."""
+    monkeypatch.setitem(_LIKELIHOODS, "_dummy_lik", None)
+    monkeypatch.delitem(_LIKELIHOODS, "_dummy_lik")
+
+    @register_likelihood("_dummy_lik")
+    class _DummyLikelihood:
+        def __init__(self, conf, key):
+            del conf, key
+
+        @staticmethod
+        def link(y):
+            return y
+
+        @staticmethod
+        def link_weight(weight, bias):
+            del bias
+            return weight
+
+        def eloglik_moments(self, t, mean, cov, y, readout):
+            del t, mean, cov, y, readout
+            return jnp.asarray(42.0)
+
+    conf = OmegaConf.create({
+        "model": "GLM",
+        "latent_dim": 2,
+        "observation_dim": 3,
+        "norm_readout": False,
+        "likelihood": "_dummy_lik",
+    })
+    obs = GLM(conf, jrnd.key(0))
+    ll = obs.eloglik_moments(
+        jnp.asarray(0), jnp.zeros((2,)), jnp.eye(2), jnp.zeros((3,))
+    )
+    chex.assert_trees_all_close(ll, jnp.asarray(42.0))

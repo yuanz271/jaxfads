@@ -136,7 +136,7 @@ class EpochHandler:
                 self.best_model = _copy_pytree(model)
                 self.patience_left = self.patience
                 improved = True
-            elif self.patience is not None:
+            elif self.patience_left is not None:
                 self.patience_left -= 1
 
         if self.checkpoint_path is not None:

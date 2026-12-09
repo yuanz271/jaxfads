@@ -233,8 +233,20 @@ def make_readout(conf, key: Array) -> StationaryLinear | VariantBiasLinear:
 
 
 # ---------------------------------------------------------------------------
-# Likelihood protocol and GLM orchestrator
+# Likelihood registry, protocol, and GLM orchestrator
 # ---------------------------------------------------------------------------
+
+_LIKELIHOODS: dict[str, Callable[..., Any]] = {}
+
+
+def register_likelihood(name: str) -> Callable:
+    """Register a GLM likelihood class or factory by config name."""
+
+    def decorator(cls: Callable[..., Any]) -> Callable[..., Any]:
+        _LIKELIHOODS[name] = cls
+        return cls
+
+    return decorator
 
 
 class Likelihood(Protocol):
@@ -345,18 +357,10 @@ class GLM(Observation):
         self.readout = make_readout(conf, readout_key)
         key, likelihood_key = jrnd.split(key)
         likelihood_name = conf.likelihood
-        if likelihood_name == "Poisson":
-            self.likelihood = Poisson(
-                conf,
-                key=likelihood_key,
-            )
-        elif likelihood_name == "Gaussian":
-            self.likelihood = Gaussian(
-                conf,
-                key=likelihood_key,
-            )
-        else:
+        likelihood_cls = _LIKELIHOODS.get(likelihood_name)
+        if likelihood_cls is None:
             raise ValueError(f"Unsupported observation likelihood '{likelihood_name}'.")
+        self.likelihood = likelihood_cls(conf, key=likelihood_key)
 
     def validate_approx(self, approx: Approx) -> None:
         """Fail-fast validation that ``approx`` is an :class:`MVN` instance."""
@@ -502,6 +506,7 @@ __all__ = [
     "Poisson",
     "make_readout",
     "quadratic_diag",
+    "register_likelihood",
     "register_readout_init",
 ]
 
@@ -511,6 +516,7 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 
+@register_likelihood("Poisson")
 class Poisson(eqx.Module, strict=True):
     """
     Poisson observation model for count data in XFADS.
@@ -624,6 +630,7 @@ class Poisson(eqx.Module, strict=True):
         return jnp.sum(y * eta - lam)
 
 
+@register_likelihood("Gaussian")
 class Gaussian(eqx.Module, strict=True):
     """
     Diagonal Gaussian observation model for continuous data in XFADS.

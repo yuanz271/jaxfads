@@ -293,6 +293,8 @@ These are fundamentally different:
 - **Observation likelihoods** (Poisson, Gaussian, Bernoulli, etc.) only
   need to evaluate `E_q[log p(y | z)]`.  They are not restricted to
   exponential families — any density or even a neural likelihood works.
+  Built-in `GLM` likelihoods are registered via `register_likelihood`
+  (`jaxfads.observations`).
 
 ### Why `approx` is passed to `eloglik`
 

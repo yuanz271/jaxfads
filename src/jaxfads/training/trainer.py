@@ -29,7 +29,8 @@ from rich.progress import (
 
 from .. import vi
 from ..logging import get_logger
-from .msteps import GaussianObservationMstep, MVNNoiseMstep
+from . import msteps as _msteps  # noqa: F401 — register built-in transforms
+from .transforms import build_model_transformation
 
 __all__ = ["batch_loss", "train"]
 
@@ -58,16 +59,6 @@ DEFAULT_TRAINER_CONFIG = DictConfig({
     # Example: ["noise", "unconstrained_prior_natural"]
     "freeze_paths": [],
 })
-
-
-def _build_model_transformation(spec):
-    spec = dict(OmegaConf.to_container(spec, resolve=True))
-    name = spec.pop("name", None)
-    if name == "gaussian_observation":
-        return GaussianObservationMstep(**spec)
-    if name == "mvn_noise":
-        return MVNNoiseMstep(**spec)
-    raise ValueError(f"Unknown model_transformation: {name!r}")
 
 
 def _resolve_attr_path(obj, parts: tuple[str, ...]):
@@ -523,7 +514,7 @@ def train(
     """
     conf = OmegaConf.merge(DEFAULT_TRAINER_CONFIG, conf)
     configured_transforms = tuple(
-        _build_model_transformation(spec) for spec in conf.model_transformations
+        build_model_transformation(spec) for spec in conf.model_transformations
     )
     model_transformations = configured_transforms + tuple(model_transformations)
 

@@ -274,7 +274,9 @@ combines these with `model.frozen_paths()` and `conf.freeze_paths`
 
 An explicit `model_transformations: []` configuration performs ordinary
 optimizer-managed training: there are no transform initializers,
-transform-owned freeze paths, or post-optimizer model updates. The runtime
+transform-owned freeze paths, or post-optimizer model updates. Additional
+serializable transforms can be registered by name via
+`register_model_transformation` (`jaxfads.training`). The runtime
 `model_transformations=()` argument is an additional custom-transform
 extension and does not override configured built-ins.
 

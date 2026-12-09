@@ -17,7 +17,7 @@ from gearax.modules import ConfModule, load_model, save_model
 from jax import Array, vmap
 from jax import numpy as jnp
 from jax import random as jrnd
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 from . import (  # noqa: F401 — side-effect registers subclasses
     core,
@@ -34,6 +34,12 @@ from .nn import DataMasker
 from .util import vmap_with_key
 
 logger = get_logger(__name__)
+
+
+def _merge_subconf(base, overrides: dict[str, Any]) -> DictConfig:
+    merged = OmegaConf.merge(base, overrides)
+    assert isinstance(merged, DictConfig)
+    return merged
 
 
 class XFADS(ConfModule):
@@ -180,7 +186,7 @@ class XFADS(ConfModule):
 
         # Sub-configs may omit duplicated dimension fields; inject the global
         # dimensions so submodules have a consistent view.
-        dyn_conf = OmegaConf.merge(
+        dyn_conf = _merge_subconf(
             self.conf.dyn_conf,
             {
                 "state_dim": self.conf.state_dim,
@@ -207,7 +213,7 @@ class XFADS(ConfModule):
             noise_free = approx.free_from_kw(scale=1.0)
         self.noise = noise_free
 
-        obs_conf = OmegaConf.merge(
+        obs_conf = _merge_subconf(
             self.conf.obs_conf,
             {
                 "state_dim": self.conf.state_dim,
@@ -237,7 +243,7 @@ class XFADS(ConfModule):
         is_nofilt_mode = str(self.conf.mode) == str(Mode.NOFILT)
         enc_free_size = int(self.conf.state_dim) if is_nofilt_mode else free_size
 
-        enc_conf = OmegaConf.merge(
+        enc_conf = _merge_subconf(
             self.conf.enc_conf,
             {
                 "observation_dim": self.conf.observation_dim,

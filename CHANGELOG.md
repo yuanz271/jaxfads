@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* Extracted `EpochHandler` into `jaxfads.training.handlers`, unified config
+  registration with `register_model_transformation` and `register_likelihood`,
+  and marked `jaxfads.ilqr` as an internal utility.
 * Added value `__eq__`/`__hash__` to `MVN` and `Integrator` subclasses (so
   `eqx.tree_equal` works on saved/loaded `XFADS` models), added
   `MVN.cov_to_free(cov)`, removed redundant intermediate `_EPS` damping in

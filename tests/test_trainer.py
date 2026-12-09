@@ -10,9 +10,19 @@ from jax import random as jrnd
 from omegaconf import OmegaConf
 
 from jaxfads import XFADS
-from jaxfads.training import GaussianObservationMstep, MVNNoiseMstep, batch_loss, train
+from jaxfads.training import (
+    GaussianObservationMstep,
+    MVNNoiseMstep,
+    batch_loss,
+    register_model_transformation,
+    train,
+)
 from jaxfads.training.msteps import gaussian_observation_stat
 from jaxfads.training.trainer import batch_elbo
+from jaxfads.training.transforms import (
+    _MODEL_TRANSFORMATIONS,
+    build_model_transformation,
+)
 
 
 @pytest.fixture
@@ -425,3 +435,30 @@ def test_param_schedule_without_freeze_paths_gets_fought_by_optimizer(
     trained = train(model, sample_data, conf=trainer_config, param_schedule=schedule)
     expected = approx.free_from_kw(scale=1.0)
     assert not jnp.allclose(trained.noise, expected, atol=1e-5)
+
+
+def test_register_model_transformation_resolves_from_config(monkeypatch):
+    """Custom model transformations registered by name build cleanly from config."""
+    monkeypatch.setitem(_MODEL_TRANSFORMATIONS, "_dummy_tx", None)
+    monkeypatch.delitem(_MODEL_TRANSFORMATIONS, "_dummy_tx")
+
+    @register_model_transformation("_dummy_tx")
+    class _DummyTx:
+        def __init__(self, scale: float = 1.0):
+            self.scale = scale
+
+        def initialize(self, model, *, key):
+            del key
+            return model
+
+        def __call__(self, model, batch, forward, *, key):
+            del batch, forward, key
+            return model
+
+        def frozen_paths(self, model) -> list[str]:
+            del model
+            return []
+
+    tx = build_model_transformation({"name": "_dummy_tx", "scale": 2.5})
+    assert isinstance(tx, _DummyTx)
+    assert tx.scale == 2.5
