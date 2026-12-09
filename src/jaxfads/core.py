@@ -284,7 +284,7 @@ def _site_filter(
 
     moment_f = jax.vmap(approx.natural_to_moment)(nature_f)
     moment_p = jnp.vstack((
-        approx.natural_to_moment(nature_f_1),
+        approx.natural_to_moment(nature_p_1),
         moment_p,
     ))  # prediction of t=1 is the prior
 
@@ -388,7 +388,8 @@ def nofilt(
         return moment_p_t
 
     moment_p_rest = jax.vmap(_step)(keys, moment[:-1], u[:-1], c[:-1])
-    moment_p = jnp.vstack((moment[0:1], moment_p_rest))
+    moment_p_1 = approx.natural_to_moment(model.prior_natural())[None]
+    moment_p = jnp.vstack((moment_p_1, moment_p_rest))
 
     return nature, moment, moment_p
 

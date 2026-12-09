@@ -161,6 +161,31 @@ def test_nofilt_shapes_and_finite():
     chex.assert_trees_all_close(nature, alpha, atol=1e-6)
 
 
+def test_initial_predictive_moment_is_prior_with_positive_kl(diag):
+    """At t=0, moment_p[0] must be the prior p(z_1), giving positive KL when q(z_1) != p(z_1)."""
+    state_dim, T = 2, 4
+    model = _DummyModel(diag, state_dim)
+    prior_nat = model.prior_natural()
+    prior_mom = diag.natural_to_moment(prior_nat)
+    param_dim = diag.param_size()
+
+    # Nonzero linear-term update shifts the posterior mean away from the prior.
+    site = jnp.zeros((T, param_dim)).at[:, :state_dim].set(1.0)
+    beta = jnp.zeros((T, param_dim)).at[:, :state_dim].set(0.5)
+    u = jnp.zeros((T, 0))
+    c = jnp.zeros((T, 0))
+
+    cases = [
+        core.filter(model, jr.key(0), jnp.arange(T), site, u, c),
+        core.smooth(model, jr.key(0), jnp.arange(T), site, beta, u, c),
+        core.causal(model, jr.key(0), jnp.arange(T), site, beta, u, c),
+        core.nofilt(model, jr.key(0), jnp.arange(T), prior_nat[None] + site, u, c),
+    ]
+    for _nature, moment, moment_p in cases:
+        chex.assert_trees_all_close(moment_p[0], prior_mom, atol=1e-6)
+        assert float(diag.kl(moment[0], moment_p[0])) > 0.1
+
+
 # -----------------------------------------------------------------------------
 # Paper semantics: Eq (4) predictive moment and Eq (12) expected predictive moment
 # -----------------------------------------------------------------------------

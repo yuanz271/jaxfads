@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Fixed `core._site_filter` (used by `filter`, `smooth`, and `causal`) and
+  `core.nofilt` so `moment_p[0]` is the initial-state prior `p(z_1)` rather
+  than the `t=1` posterior, restoring the `KL(q(z_1) || p(z_1))` term in the
+  ELBO.
 * Added `Observation.eloglik_moments(t, mean, cov, y)` and the derived
   read-only `Observation.supports_moment_likelihood` property to replace
   `hasattr`-based dispatch in `XFADS`, and updated `XFADS.latent_moments` /
