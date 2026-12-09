@@ -186,7 +186,6 @@ def test_encoder_free_to_natural_diag_matches_softplus():
     chex.assert_trees_all_close(natural[dim:], expected_j, atol=1e-6)
 
 
-
 @pytest.mark.parametrize("rank", [0, 2, 5])
 def test_encoder_free_zero_baseline_matches_across_ranks(rank):
     """At free=0, all ranks produce the same isotropic baseline precision."""
@@ -249,3 +248,19 @@ def test_transition_points_explicit_mc_matches_base_contract(dim, rank):
 
     chex.assert_shape(points, (mc_size, dim))
     chex.assert_trees_all_close(weights, jnp.full((mc_size,), 1.0 / mc_size), atol=1e-8)
+
+
+@pytest.mark.parametrize(
+    "rank,expected_full,expected_diag",
+    [
+        (0, False, True),
+        (2, True, False),
+        (5, True, False),
+    ],
+)
+def test_mvn_layout_properties(rank, expected_full, expected_diag):
+    """Public rank / is_full / is_diagonal properties reflect MVN layout."""
+    mvn = MVN(dim=5, rank=rank)
+    assert mvn.rank == rank
+    assert mvn.is_full is expected_full
+    assert mvn.is_diagonal is expected_diag

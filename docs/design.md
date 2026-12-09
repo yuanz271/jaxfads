@@ -266,10 +266,13 @@ and therefore stores flat moment/natural parameters of size `2D`.
 For caller uniformity, `MVN.unpack(moment)` still returns a *full* covariance
 matrix of shape `(D, D)` (diagonal in value).
 
-### Additional methods (MVN-specific)
+### Additional methods and properties (MVN-specific)
 
-| Method | Role |
+| Member | Role |
 |--------|------|
+| `rank` | Read-only `int` rank of the encoder precision factor (`0` for diagonal). |
+| `is_full` | Read-only `bool`; `True` for full-covariance EF layout (`rank > 0`). |
+| `is_diagonal` | Read-only `bool`; `True` for diagonal EF layout (`rank == 0`). |
 | `pack(mean, cov) → moment` | Convert `(E[z], Cov(z))` into moment parameters `E[T(z)]`. |
 | `unpack(moment) → (mean, cov)` | Extract `(E[z], Cov(z))` from moment parameters. |
 
@@ -316,11 +319,14 @@ XFADS distinguishes three conceptual spaces: Markov **state space**
 
 `Dynamics` exposes optional default hooks (`fixed_prior`, `latent_dim`,
 `state_to_latent`, `init_prior_and_noise`, `validate_integrator`, and
-`frozen_paths`) that default to identity/no-ops. Dynamics with auxiliary Markov
-states (such as `HidaMatern`) map state moments `(mean_z, cov_z)` into latent
-space `(mean_f, cov_f)` via `XFADS.latent_moments(moment)` before analytic
-`GLM.eloglik_moments` and `GaussianObservationMstep`, without introducing a
-second `Approx` instance.
+`frozen_paths`) that default to identity/no-ops. `Observation` exposes
+`eloglik_moments(t, mean, cov, y)` (raising `NotImplementedError` by default)
+and a derived read-only `supports_moment_likelihood` property (`True` when a
+subclass overrides `eloglik_moments`, as `GLM` does). Dynamics with auxiliary
+Markov states (such as `HidaMatern`) map state moments `(mean_z, cov_z)` into
+latent space `(mean_f, cov_f)` via `XFADS.latent_moments(moment)` before
+`Observation.eloglik_moments` and `GaussianObservationMstep`, without
+introducing a second `Approx` instance.
 
 ## Adding a New Distribution
 

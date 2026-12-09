@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+* Added `Observation.eloglik_moments(t, mean, cov, y)` and the derived
+  read-only `Observation.supports_moment_likelihood` property to replace
+  `hasattr`-based dispatch in `XFADS`, and updated `XFADS.latent_moments` /
+  `XFADS.eloglik` to honor the passed `approx` consistently.
+* Added public read-only `MVN.rank`, `MVN.is_full`, and `MVN.is_diagonal`
+  properties and migrated cross-module callers (`HidaMatern`, `MVNNoiseMstep`)
+  off private `MVN._layout` / `MVN._rank` attributes.
+* Cached `HidaMatern` float64 NumPy block assembly and locked
+  `prior_and_noise_cov()` output dtype to `Af.dtype`.
+
 ## 0.12.0
 
 * **Breaking (direct component callers):** `GLM`, `make_readout`, and

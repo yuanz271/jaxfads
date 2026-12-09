@@ -173,7 +173,10 @@ def test_hida_matern_validation_and_rank_modes():
         jr.key(0),
     )
     assert model_lr.observation.readout.weight.shape == (8, 2)
-    assert model_lr.approx._rank == 2
+    assert model_lr.observation.supports_moment_likelihood
+    assert model_lr.approx.rank == 2
+    assert model_lr.approx.is_full
+    assert not model_lr.approx.is_diagonal
 
     # Diagonal MVN (rank=0) is allowed when L == K (all order=0, omega=0)
     kernels_diag = [
@@ -188,7 +191,9 @@ def test_hida_matern_validation_and_rank_modes():
         ),
         jr.key(0),
     )
-    assert model_diag.approx._layout.is_diag
+    assert model_diag.approx.rank == 0
+    assert model_diag.approx.is_diagonal
+    assert not model_diag.approx.is_full
 
     # Diagonal MVN (rank=0) is rejected when L > K
     with pytest.raises(ValueError, match="full-covariance MVN"):
@@ -241,8 +246,40 @@ def test_hida_matern_validation_and_rank_modes():
 
     conf_custom = _model_conf(kernels=kernels_diag, readout_init=None)
     conf_custom.obs_conf = OmegaConf.create({"model": "_MomentlessObs"})
+    obs_stub = _MomentlessObs(conf_custom.obs_conf, jr.key(0))
+    assert not obs_stub.supports_moment_likelihood
+    with pytest.raises(NotImplementedError, match="eloglik_moments"):
+        obs_stub.eloglik_moments(
+            jnp.asarray(0), jnp.zeros((2,)), jnp.eye(2), jnp.zeros((4,))
+        )
     with pytest.raises(NotImplementedError, match="eloglik_moments"):
         XFADS(conf_custom, jr.key(0))
+
+
+def test_hida_matern_prior_and_noise_cov_cached_and_dtype_locked():
+    """HidaMatern caches NumPy assembly, keeps only Af as a leaf, and locks dtype."""
+    dyn = HidaMatern(
+        OmegaConf.create({
+            "dt": 0.04,
+            "state_dim": 4,
+            "kernels": [
+                {"sigma": 1.0, "rho": 0.5, "omega": 0.0, "order": 1},
+                {"sigma": 1.5, "rho": 0.8, "omega": 1.5, "order": 0},
+            ],
+        }),
+        key=jr.key(0),
+    )
+
+    # Only Af is stored as an Equinox array leaf (no dead Q0/Qf leaves).
+    leaves = jax.tree.leaves(eqx.filter(dyn, eqx.is_inexact_array))
+    assert len(leaves) == 1
+    chex.assert_trees_all_close(leaves[0], dyn.Af, rtol=0.0, atol=0.0)
+
+    q0_a, qf_a = dyn.prior_and_noise_cov()
+    q0_b, qf_b = dyn.prior_and_noise_cov()
+    assert q0_a.dtype == dyn.Af.dtype
+    assert qf_a.dtype == dyn.Af.dtype
+    chex.assert_trees_all_close((q0_a, qf_a), (q0_b, qf_b), rtol=0.0, atol=0.0)
 
 
 @pytest.mark.parametrize("likelihood", ["Gaussian", "Poisson"])

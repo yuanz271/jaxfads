@@ -131,7 +131,7 @@ class MVNNoiseMstep:
             approx.canon_to_moment(approx.free_to_canon(model.noise))
         )
         cov = _ema(current_cov, cov, self.update_rate)
-        if approx._layout.is_diag:
+        if approx.is_diagonal:
             cov = jnp.diag(jnp.maximum(jnp.diagonal(cov), _EPS))
         else:
             cov = _project_psd(cov, _EPS)

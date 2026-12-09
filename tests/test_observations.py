@@ -5,40 +5,38 @@ from jax import numpy as jnp
 from jax import random as jrnd
 from omegaconf import OmegaConf
 
+from jaxfads import XFADS
+from jaxfads.base import Observation
 from jaxfads.constraints import _EPS
 from jaxfads.distributions import MVN
 from jaxfads.observations import GLM, Gaussian, quadratic_diag
 
 
 def _poisson_conf(latent_dim: int, observation_dim: int, *, n_steps: int = 0):
-    return OmegaConf.create(
-        dict(
-            model="GLM",
-            latent_dim=latent_dim,
-            observation_dim=observation_dim,
-            n_steps=n_steps,
-            norm_readout=False,
-            likelihood="Poisson",
-            _approx_name="MVN",
-            # Default readout initializer is "fa".
-        )
-    )
+    return OmegaConf.create({
+        "model": "GLM",
+        "latent_dim": latent_dim,
+        "observation_dim": observation_dim,
+        "n_steps": n_steps,
+        "norm_readout": False,
+        "likelihood": "Poisson",
+        "_approx_name": "MVN",
+        # Default readout initializer is "fa".
+    })
 
 
 def _gaussian_conf(latent_dim: int, observation_dim: int, *, n_steps: int = 0):
-    return OmegaConf.create(
-        dict(
-            model="GLM",
-            latent_dim=latent_dim,
-            observation_dim=observation_dim,
-            cov=[1.0] * observation_dim,
-            n_steps=n_steps,
-            norm_readout=False,
-            likelihood="Gaussian",
-            _approx_name="MVN",
-            # Default readout initializer is "fa".
-        )
-    )
+    return OmegaConf.create({
+        "model": "GLM",
+        "latent_dim": latent_dim,
+        "observation_dim": observation_dim,
+        "cov": [1.0] * observation_dim,
+        "n_steps": n_steps,
+        "norm_readout": False,
+        "likelihood": "Gaussian",
+        "_approx_name": "MVN",
+        # Default readout initializer is "fa".
+    })
 
 
 def test_poisson_eloglik_shape_and_finite():
@@ -231,3 +229,74 @@ def test_gaussian_eloglik_matches_dense_mvn():
         + delta @ jnp.linalg.solve(sigma_y, delta)
     )
     chex.assert_trees_all_close(ll, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_observation_moment_likelihood_dispatch_and_approx_forwarding():
+    """XFADS dispatches via supports_moment_likelihood and honors passed approx."""
+
+    class _FallbackObs(Observation):
+        def __init__(self, conf, key):
+            del key
+            self.conf = conf
+
+        def eloglik(self, key, t, moment, y, approx, mc_size):
+            del key, t, y, mc_size
+            mean, _ = approx.unpack(moment)
+            return jnp.sum(mean)
+
+        def initialize(self, t, y, u, c):
+            del t, y, u, c
+            return self
+
+    def _base_conf(obs_conf):
+        return OmegaConf.create({
+            "mode": "smooth",
+            "observation_dim": 3,
+            "state_dim": 2,
+            "dynamics": "Identity",
+            "integrator": "Identity",
+            "approx": "MVN",
+            "approx_kwargs": {},
+            "mc_size": 2,
+            "seed": 0,
+            "dropout": 0.0,
+            "dyn_conf": {"input_dim": 0, "context_dim": 0},
+            "enc_conf": {"width": 8, "depth": 1, "dropout": None},
+            "obs_conf": obs_conf,
+        })
+
+    # Momentless Observation works with identity dynamics via eloglik fallback.
+    model_fb = XFADS(_base_conf({"model": "_FallbackObs"}), jrnd.key(0))
+    assert not model_fb.observation.supports_moment_likelihood
+    with pytest.raises(NotImplementedError, match="eloglik_moments"):
+        model_fb.observation.eloglik_moments(
+            jnp.asarray(0), jnp.zeros((2,)), jnp.eye(2), jnp.zeros((3,))
+        )
+
+    approx_diag = MVN(dim=2, rank=0)
+    mean_diag = jnp.array([1.5, -0.5])
+    moment_diag = approx_diag.pack(mean_diag, jnp.eye(2))
+    y = jnp.zeros((3,))
+    val_fb = model_fb.eloglik(
+        jrnd.key(1), jnp.asarray(0), moment_diag, y, approx_diag, mc_size=2
+    )
+    chex.assert_trees_all_close(val_fb, jnp.sum(mean_diag))
+
+    # Moment-capable GLM uses supports_moment_likelihood and honors passed approx.
+    model_glm = XFADS(
+        _base_conf({
+            "model": "GLM",
+            "likelihood": "Gaussian",
+            "cov": [0.5] * 3,
+            "norm_readout": False,
+            "readout_init": None,
+        }),
+        jrnd.key(0),
+    )
+    assert model_glm.observation.supports_moment_likelihood
+    ll_via_model = model_glm.eloglik(
+        jrnd.key(1), jnp.asarray(0), moment_diag, y, approx_diag, mc_size=2
+    )
+    mean_u, cov_u = approx_diag.unpack(moment_diag)
+    ll_direct = model_glm.observation.eloglik_moments(jnp.asarray(0), mean_u, cov_u, y)
+    chex.assert_trees_all_close(ll_via_model, ll_direct, rtol=0.0, atol=1e-6)

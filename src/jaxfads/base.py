@@ -467,6 +467,22 @@ class Observation(SubclassRegistryMixin, ConfModule):
         """
         ...
 
+    @property
+    def supports_moment_likelihood(self) -> bool:
+        """Whether this observation model overrides :meth:`eloglik_moments`."""
+        return type(self).eloglik_moments is not Observation.eloglik_moments
+
+    def eloglik_moments(self, t: Array, mean: Array, cov: Array, y: Array) -> Array:
+        """Compute expected log-likelihood from latent-space ``(mean, cov)``.
+
+        Subclasses supporting analytic/moment-based scoring after
+        :meth:`Dynamics.state_to_latent` override this method.
+        """
+        del t, mean, cov, y
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement eloglik_moments(t, mean, cov, y)."
+        )
+
     @abstractmethod
     def initialize(self, t: Array, y: Array, u: Array, c: Array) -> Observation:
         """

@@ -222,8 +222,9 @@ class XFADS(ConfModule):
         key, ky = jrnd.split(key)
         observation_model_cls = Observation.get_subclass(obs_conf.model)
         self.observation = observation_model_cls(obs_conf, key=ky)
-        if type(self.dynamics).state_to_latent is not Dynamics.state_to_latent and not (
-            hasattr(self.observation, "eloglik_moments")
+        if (
+            type(self.dynamics).state_to_latent is not Dynamics.state_to_latent
+            and not self.observation.supports_moment_likelihood
         ):
             raise NotImplementedError(
                 f"{type(self.dynamics).__name__} defines state_to_latent, which "
@@ -268,9 +269,12 @@ class XFADS(ConfModule):
             paths.extend(["noise", "unconstrained_prior_natural"])
         return paths
 
-    def latent_moments(self, moment: Array) -> tuple[Array, Array]:
+    def latent_moments(
+        self, moment: Array, *, approx: Approx | None = None
+    ) -> tuple[Array, Array]:
         """Unpack state-space ``moment`` and transform to latent ``(mean, cov)``."""
-        unpack = self.approx.unpack
+        target_approx = self.approx if approx is None else approx
+        unpack = target_approx.unpack
         for _ in range(moment.ndim - 1):
             unpack = vmap(unpack)
         mean_z, cov_z = unpack(moment)
@@ -286,8 +290,8 @@ class XFADS(ConfModule):
         mc_size: int,
     ) -> Array:
         """Evaluate observation expected log-likelihood in latent space."""
-        if hasattr(self.observation, "eloglik_moments"):
-            mean_f, cov_f = self.latent_moments(moment)
+        if self.observation.supports_moment_likelihood:
+            mean_f, cov_f = self.latent_moments(moment, approx=approx)
             return self.observation.eloglik_moments(t, mean_f, cov_f, y)
         return self.observation.eloglik(key, t, moment, y, approx, mc_size)
 

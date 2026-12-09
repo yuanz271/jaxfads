@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from math import factorial, isfinite
 from typing import ClassVar
 
@@ -161,10 +162,11 @@ def _block_dynamics(
     return Af, Qf, Q0
 
 
-def _assemble_hida_matern(
+@lru_cache(maxsize=128)
+def _assemble_hida_matern_np(
     kernels: tuple[tuple[float, float, float, int], ...], dt: float
-) -> tuple[Array, Array, Array, tuple[int, ...], tuple[float, ...]]:
-    """Assemble correlation-scaled block-diagonal ``(Af, Qf, Q0)`` and selection metadata."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, ...], tuple[float, ...]]:
+    """Assemble cached float64 block-diagonal ``(Af, Qf, Q0)`` and selection metadata."""
     blocks = [
         _block_dynamics(rho, omega, order, dt) for (_, rho, omega, order) in kernels
     ]
@@ -185,14 +187,10 @@ def _assemble_hida_matern(
         offsets.append(cursor)
         cursor = end
 
-    dtype = jnp.result_type(1.0)
-    return (
-        jnp.asarray(Af, dtype=dtype),
-        jnp.asarray(Qf, dtype=dtype),
-        jnp.asarray(Q0, dtype=dtype),
-        tuple(offsets),
-        scales,
-    )
+    for arr in (Af, Qf, Q0):
+        arr.flags.writeable = False
+
+    return Af, Qf, Q0, tuple(offsets), scales
 
 
 def _cov_to_free(approx: MVN, cov: Array) -> Array:
@@ -229,16 +227,16 @@ class HidaMatern(Dynamics):
         self.conf = conf
         dt = _validate_float(_get_conf(conf, "dt"), "dt", positive=True)
         kernels = _parse_kernels(_get_conf(conf, "kernels"))
-        Af, _Qf, _Q0, offsets, scales = _assemble_hida_matern(kernels, dt)
+        Af_np, _Qf_np, _Q0_np, offsets, scales = _assemble_hida_matern_np(kernels, dt)
 
         state_dim = _get_conf(conf, "state_dim", required=False)
-        if state_dim is not _MISSING and int(state_dim) != Af.shape[0]:
+        if state_dim is not _MISSING and int(state_dim) != Af_np.shape[0]:
             raise ValueError(
                 f"HidaMatern state_dim mismatch: got state_dim={int(state_dim)}, "
-                f"expected {Af.shape[0]} for configured kernels."
+                f"expected {Af_np.shape[0]} for configured kernels."
             )
 
-        self.Af = Af
+        self.Af = jnp.asarray(Af_np, dtype=jnp.result_type(1.0))
         self._kernels = kernels
         self._dt = dt
         self._offsets = offsets
@@ -274,8 +272,11 @@ class HidaMatern(Dynamics):
 
     def prior_and_noise_cov(self) -> tuple[Array, Array]:
         """Return correlation-scaled ``(Q0, Qf)`` covariances."""
-        _, Qf, Q0, _, _ = _assemble_hida_matern(self._kernels, self._dt)
-        return Q0, Qf
+        _, Qf_np, Q0_np, _, _ = _assemble_hida_matern_np(self._kernels, self._dt)
+        return (
+            jnp.asarray(Q0_np, dtype=self.Af.dtype),
+            jnp.asarray(Qf_np, dtype=self.Af.dtype),
+        )
 
     def init_prior_and_noise(self, approx: Approx) -> tuple[Array, Array]:
         """Encode coupled ``(Q0, Qf)`` into free-form ``MVN`` parameters."""
@@ -283,7 +284,7 @@ class HidaMatern(Dynamics):
             raise TypeError(
                 f"HidaMatern requires approx='MVN', got {type(approx).__name__}."
             )
-        if self.latent_dim() != self.Af.shape[0] and not approx._layout.is_full:
+        if self.latent_dim() != self.Af.shape[0] and not approx.is_full:
             raise ValueError(
                 "HidaMatern with auxiliary Markov states (order > 0 or omega != 0) "
                 "requires full-covariance MVN (rank >= 1), not diagonal rank=0."

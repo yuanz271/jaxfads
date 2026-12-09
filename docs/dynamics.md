@@ -142,7 +142,8 @@ XFADS separates three conceptual spaces:
 - **Latent space (`latent_dim = K`)**: interpretable factors $f_t = T(z_t)$
   produced by `Dynamics.state_to_latent` (identity by default: `latent_dim == state_dim`).
 - **Observation space (`observation_dim = N`)**: measurements $y_t \mid f_t$
-  read out from latent space by `Observation`.
+  read out from latent space by `Observation` (via `eloglik_moments` when
+  `Observation.supports_moment_likelihood` is `True`).
 
 `Dynamics` provides optional default hooks (identity / no-ops by default):
 

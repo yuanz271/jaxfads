@@ -194,8 +194,23 @@ class MVN(Approx):
         self._ut_kappa = ut_kappa
 
     # ---------------------------------------------------------------------
-    # sizes
+    # properties & sizes
     # ---------------------------------------------------------------------
+
+    @property
+    def rank(self) -> int:
+        """Rank of the encoder precision factor (``0`` for diagonal layout)."""
+        return self._rank
+
+    @property
+    def is_full(self) -> bool:
+        """Whether this MVN uses the full-covariance exponential-family layout."""
+        return self._layout.is_full
+
+    @property
+    def is_diagonal(self) -> bool:
+        """Whether this MVN uses the diagonal exponential-family layout."""
+        return self._layout.is_diag
 
     def param_size(self) -> int:
         """See base class."""
@@ -483,7 +498,6 @@ class MVN(Approx):
         """
         _, Q = self.unpack(noise)
         return self.pack(z, Q)
-
 
 
 # ---------------------------------------------------------------------------
