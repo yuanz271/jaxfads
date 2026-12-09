@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from functools import lru_cache
 from math import factorial, isfinite
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 
 import equinox as eqx
 import jax
@@ -56,7 +55,18 @@ def _validate_order(value) -> int:
     return order
 
 
-def _parse_kernels(kernels_conf) -> tuple[tuple[float, float, float, int], ...]:
+class _KernelSpec(NamedTuple):
+    sigma: float
+    rho: float
+    omega: float
+    order: int
+
+    @property
+    def block_dim(self) -> int:
+        return (self.order + 1) * (1 if self.omega == 0.0 else 2)
+
+
+def _parse_kernels(kernels_conf) -> tuple[_KernelSpec, ...]:
     kernels_raw = (
         OmegaConf.to_container(kernels_conf, resolve=True)
         if OmegaConf.is_config(kernels_conf)
@@ -67,19 +77,21 @@ def _parse_kernels(kernels_conf) -> tuple[tuple[float, float, float, int], ...]:
     if len(kernels_raw) == 0:
         raise ValueError("HidaMatern requires at least one kernel in dyn_conf.kernels.")
 
-    parsed = []
+    parsed: list[_KernelSpec] = []
     for idx, spec in enumerate(kernels_raw):
         if not isinstance(spec, Mapping):
             raise TypeError(f"Kernel entry {idx} must be a mapping, got {spec!r}")
         unknown = set(spec) - _KERNEL_KEYS
         if unknown:
             raise ValueError(f"Kernel entry {idx} has unknown keys: {sorted(unknown)}")
-        parsed.append((
-            _validate_float(spec.get("sigma", 1.0), "sigma", positive=True),
-            _validate_float(spec.get("rho", 1.0), "rho", positive=True),
-            _validate_float(spec.get("omega", 0.0), "omega"),
-            _validate_order(spec.get("order", 0)),
-        ))
+        parsed.append(
+            _KernelSpec(
+                sigma=_validate_float(spec.get("sigma", 1.0), "sigma", positive=True),
+                rho=_validate_float(spec.get("rho", 1.0), "rho", positive=True),
+                omega=_validate_float(spec.get("omega", 0.0), "omega"),
+                order=_validate_order(spec.get("order", 0)),
+            )
+        )
     return tuple(parsed)
 
 
@@ -134,11 +146,11 @@ def _real_repr(mat: np.ndarray) -> np.ndarray:
 
 
 def _block_dynamics(
-    rho: float, omega: float, order: int, dt: float
+    kernel: _KernelSpec, dt: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return correlation-scaled real ``(Af, Qf, Q0)`` for one kernel block."""
-    K0_raw = _unit_matern_state_covariance(order, 0.0, rho, omega)
-    Kt_raw = _unit_matern_state_covariance(order, dt, rho, omega)
+    K0_raw = _unit_matern_state_covariance(kernel.order, 0.0, kernel.rho, kernel.omega)
+    Kt_raw = _unit_matern_state_covariance(kernel.order, dt, kernel.rho, kernel.omega)
     state_scale = 1.0 / np.sqrt(np.real(np.diag(K0_raw)))
     K0 = state_scale[:, None] * K0_raw * state_scale[None, :]
     Kt = state_scale[:, None] * Kt_raw * state_scale[None, :]
@@ -148,7 +160,7 @@ def _block_dynamics(
     Af_c = K0_inv_KtH.conj().T
     Qf_c = K0 - Kt @ K0_inv_KtH
 
-    if omega == 0.0:
+    if kernel.omega == 0.0:
         Af = Af_c.real
         Qf = 0.5 * (Qf_c.real + Qf_c.real.T)
         Q0 = 0.5 * (K0.real + K0.real.T)
@@ -162,35 +174,25 @@ def _block_dynamics(
     return Af, Qf, Q0
 
 
-@lru_cache(maxsize=128)
-def _assemble_hida_matern_np(
-    kernels: tuple[tuple[float, float, float, int], ...], dt: float
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, ...], tuple[float, ...]]:
-    """Assemble cached float64 block-diagonal ``(Af, Qf, Q0)`` and selection metadata."""
-    blocks = [
-        _block_dynamics(rho, omega, order, dt) for (_, rho, omega, order) in kernels
-    ]
-
-    total_dim = sum(block[0].shape[0] for block in blocks)
+def _assemble_system(
+    kernels: tuple[_KernelSpec, ...], dt: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Assemble float64 block-diagonal ``(Af, Qf, Q0)`` for ``kernels``."""
+    total_dim = sum(k.block_dim for k in kernels)
     Af = np.zeros((total_dim, total_dim), dtype=np.float64)
     Qf = np.zeros((total_dim, total_dim), dtype=np.float64)
     Q0 = np.zeros((total_dim, total_dim), dtype=np.float64)
-    offsets: list[int] = []
-    scales = tuple(sigma for (sigma, _, _, _) in kernels)
 
     cursor = 0
-    for af_k, qf_k, q0_k in blocks:
-        end = cursor + af_k.shape[0]
+    for kernel in kernels:
+        af_k, qf_k, q0_k = _block_dynamics(kernel, dt)
+        end = cursor + kernel.block_dim
         Af[cursor:end, cursor:end] = af_k
         Qf[cursor:end, cursor:end] = qf_k
         Q0[cursor:end, cursor:end] = q0_k
-        offsets.append(cursor)
         cursor = end
 
-    for arr in (Af, Qf, Q0):
-        arr.flags.writeable = False
-
-    return Af, Qf, Q0, tuple(offsets), scales
+    return Af, Qf, Q0
 
 
 def _cov_to_free(approx: MVN, cov: Array) -> Array:
@@ -217,7 +219,7 @@ class HidaMatern(Dynamics):
     fixed_prior: ClassVar[bool] = True
 
     Af: Array
-    _kernels: tuple[tuple[float, float, float, int], ...] = eqx.field(static=True)
+    _kernels: tuple[_KernelSpec, ...] = eqx.field(static=True)
     _dt: float = eqx.field(static=True)
     _offsets: tuple[int, ...] = eqx.field(static=True)
     _scales: tuple[float, ...] = eqx.field(static=True)
@@ -227,20 +229,26 @@ class HidaMatern(Dynamics):
         self.conf = conf
         dt = _validate_float(_get_conf(conf, "dt"), "dt", positive=True)
         kernels = _parse_kernels(_get_conf(conf, "kernels"))
-        Af_np, _Qf_np, _Q0_np, offsets, scales = _assemble_hida_matern_np(kernels, dt)
+
+        offsets: list[int] = []
+        total_dim = 0
+        for kernel in kernels:
+            offsets.append(total_dim)
+            total_dim += kernel.block_dim
 
         state_dim = _get_conf(conf, "state_dim", required=False)
-        if state_dim is not _MISSING and int(state_dim) != Af_np.shape[0]:
+        if state_dim is not _MISSING and int(state_dim) != total_dim:
             raise ValueError(
                 f"HidaMatern state_dim mismatch: got state_dim={int(state_dim)}, "
-                f"expected {Af_np.shape[0]} for configured kernels."
+                f"expected {total_dim} for configured kernels."
             )
 
+        Af_np, _, _ = _assemble_system(kernels, dt)
         self.Af = jnp.asarray(Af_np, dtype=jnp.result_type(1.0))
         self._kernels = kernels
         self._dt = dt
-        self._offsets = offsets
-        self._scales = scales
+        self._offsets = tuple(offsets)
+        self._scales = tuple(k.sigma for k in kernels)
 
     def eval(self, z: Array, u: Array, c: Array, *, key=None) -> Array:
         """One-step discrete-time linear transition ``z_{t+1} = A_f z_t``."""
@@ -272,7 +280,7 @@ class HidaMatern(Dynamics):
 
     def prior_and_noise_cov(self) -> tuple[Array, Array]:
         """Return correlation-scaled ``(Q0, Qf)`` covariances."""
-        _, Qf_np, Q0_np, _, _ = _assemble_hida_matern_np(self._kernels, self._dt)
+        _, Qf_np, Q0_np = _assemble_system(self._kernels, self._dt)
         return (
             jnp.asarray(Q0_np, dtype=self.Af.dtype),
             jnp.asarray(Qf_np, dtype=self.Af.dtype),

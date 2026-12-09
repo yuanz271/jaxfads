@@ -9,8 +9,8 @@
 * Added public read-only `MVN.rank`, `MVN.is_full`, and `MVN.is_diagonal`
   properties and migrated cross-module callers (`HidaMatern`, `MVNNoiseMstep`)
   off private `MVN._layout` / `MVN._rank` attributes.
-* Cached `HidaMatern` float64 NumPy block assembly and locked
-  `prior_and_noise_cov()` output dtype to `Af.dtype`.
+* Simplified `HidaMatern` kernel specification (`_KernelSpec`) and system
+  assembly, and locked `prior_and_noise_cov()` output dtype to `Af.dtype`.
 
 ## 0.12.0
 

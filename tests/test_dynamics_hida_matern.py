@@ -256,8 +256,8 @@ def test_hida_matern_validation_and_rank_modes():
         XFADS(conf_custom, jr.key(0))
 
 
-def test_hida_matern_prior_and_noise_cov_cached_and_dtype_locked():
-    """HidaMatern caches NumPy assembly, keeps only Af as a leaf, and locks dtype."""
+def test_hida_matern_single_leaf_and_dtype_locked_cov():
+    """HidaMatern keeps only Af as an array leaf and locks (Q0, Qf) dtype to Af."""
     dyn = HidaMatern(
         OmegaConf.create({
             "dt": 0.04,
