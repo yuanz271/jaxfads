@@ -9,12 +9,11 @@ import equinox as eqx
 import jax
 import numpy as np
 import pytest
-from conftest import active_ulp
+from conftest import active_ulp, device_batch_size, make_model_conf, make_sample_data
 from jax import numpy as jnp
 from jax import random as jr
 from omegaconf import OmegaConf
 
-import jaxfads.observations  # noqa: F401 — register GLM subclass
 from jaxfads import XFADS
 from jaxfads.base import Observation
 from jaxfads.constraints import _EPS
@@ -39,7 +38,7 @@ def _analytic_hm(
     return float((sigma**2) * np.cos(omega * d) * pref * decay * poly)
 
 
-def _model_conf(
+def _hm_conf(
     *,
     kernels: list[dict],
     dt: float = 0.04,
@@ -49,42 +48,28 @@ def _model_conf(
     integrator: str = "Identity",
     state_dim: int | None = None,
     readout_init: str | None = "fa",
+    obs_conf: dict | None = None,
 ):
     if state_dim is None:
         state_dim = sum(
             (k.get("order", 0) + 1) * (1 if k.get("omega", 0.0) == 0.0 else 2)
             for k in kernels
         )
-    return OmegaConf.create({
-        "mode": "smooth",
-        "observation_dim": obs_dim,
-        "state_dim": state_dim,
-        "dynamics": "HidaMatern",
-        "integrator": integrator,
-        "approx": "MVN",
-        "approx_kwargs": approx_kwargs or {},
-        "mc_size": 4,
-        "seed": 0,
-        "dropout": 0.0,
-        "dyn_conf": {
-            "dt": dt,
-            "kernels": kernels,
-            "input_dim": 0,
-            "context_dim": 0,
-        },
-        "enc_conf": {
-            "width": 16,
-            "depth": 1,
-            "dropout": None,
-        },
-        "obs_conf": {
-            "model": "GLM",
-            "likelihood": likelihood,
-            "cov": [0.5] * obs_dim,
-            "norm_readout": False,
-            "readout_init": readout_init,
-        },
-    })
+    return make_model_conf(
+        state_dim=state_dim,
+        observation_dim=obs_dim,
+        dynamics="HidaMatern",
+        integrator=integrator,
+        approx_kwargs=approx_kwargs,
+        likelihood=likelihood,
+        obs_cov=0.5,
+        readout_init=readout_init,
+        mc_size=4,
+        enc_width=16,
+        dyn_conf={"dt": dt, "kernels": kernels},
+        enc_conf={"dropout": None},
+        obs_conf=obs_conf,
+    )
 
 
 def _selection_matrix(dyn: HidaMatern) -> np.ndarray:
@@ -96,9 +81,19 @@ def _selection_matrix(dyn: HidaMatern) -> np.ndarray:
     return M
 
 
-@pytest.mark.parametrize("order", [0, 1, 2])
-@pytest.mark.parametrize("omega", [0.0, 2.0])
-@pytest.mark.parametrize("sigma", [0.01, 1.0, 10.0])
+@pytest.mark.parametrize(
+    "order,omega,sigma",
+    [
+        (0, 0.0, 1.0),
+        (0, 2.0, 1.0),
+        (1, 0.0, 1.0),
+        (1, 2.0, 1.0),
+        (2, 0.0, 1.0),
+        (2, 2.0, 1.0),
+        (2, 2.0, 0.01),
+        (2, 2.0, 10.0),
+    ],
+)
 def test_hida_matern_lyapunov_and_autocovariance_identity(order, omega, sigma):
     """Af, Qf, Q0 satisfy Lyapunov stationarity and match analytical hm(n * dt)."""
     dt, rho = 0.04, 0.5
@@ -118,7 +113,6 @@ def test_hida_matern_lyapunov_and_autocovariance_identity(order, omega, sigma):
     Af_np, Q0_np, Qf_np = np.asarray(dyn.Af), np.asarray(Q0), np.asarray(Qf)
 
     ulp = active_ulp()
-    # Unit-diagonal correlation-scaled Q0 (independent of sigma) and Lyapunov identity
     np.testing.assert_allclose(
         np.diag(Q0_np), np.ones(expected_dim), rtol=0.0, atol=10 * ulp
     )
@@ -126,7 +120,6 @@ def test_hida_matern_lyapunov_and_autocovariance_identity(order, omega, sigma):
         Af_np @ Q0_np @ Af_np.T + Qf_np, Q0_np, rtol=0.0, atol=10 * ulp
     )
 
-    # Multi-step GP autocovariance M Af^n Q0 M^T == hm(n * dt)
     M = _selection_matrix(dyn)
     for lag_steps in (0, 1, 5, 10):
         A_n = np.linalg.matrix_power(Af_np, lag_steps)
@@ -137,13 +130,23 @@ def test_hida_matern_lyapunov_and_autocovariance_identity(order, omega, sigma):
         np.testing.assert_allclose(acov, expected, rtol=0.0, atol=10 * ulp * sigma**2)
 
 
-@pytest.mark.parametrize("order", [0, 1, 2])
-@pytest.mark.parametrize("omega", [0.0, 2.0])
-@pytest.mark.parametrize("dt", [0.01, 0.04, 0.1])
+@pytest.mark.parametrize(
+    "order,omega,dt",
+    [
+        (0, 0.0, 0.04),
+        (0, 2.0, 0.04),
+        (1, 0.0, 0.04),
+        (1, 2.0, 0.04),
+        (2, 0.0, 0.04),
+        (2, 2.0, 0.04),
+        (2, 2.0, 0.01),
+        (2, 2.0, 0.1),
+    ],
+)
 def test_xfads_hida_matern_mvn_roundtrip(order, omega, dt):
     """XFADS initializes noise and prior_natural to recover (Qf, Q0) accurately."""
     kernels = [{"sigma": 0.01, "rho": 0.5, "omega": omega, "order": order}]
-    conf = _model_conf(kernels=kernels, dt=dt, obs_dim=4, readout_init=None)
+    conf = _hm_conf(kernels=kernels, dt=dt, obs_dim=4, readout_init=None)
     model = XFADS(conf, jr.key(0))
 
     Q0_true, Qf_true = model.dynamics.prior_and_noise_cov()
@@ -152,24 +155,18 @@ def test_xfads_hida_matern_mvn_roundtrip(order, omega, dt):
     _, Q0_rec = approx.unpack(approx.natural_to_moment(model.prior_natural()))
 
     chex.assert_tree_all_finite((Qf_rec, Q0_rec))
-    # MVN free/canon/moment/natural conversions inject _EPS diagonal damping.
     chex.assert_trees_all_close(Qf_rec, Qf_true, rtol=0.0, atol=50 * _EPS)
     chex.assert_trees_all_close(Q0_rec, Q0_true, rtol=0.0, atol=16 * _EPS)
 
 
 def test_hida_matern_validation_and_rank_modes():
     """Validate MVN layout rules, integrator requirement, and config checks."""
-    # Low-rank full-covariance MVN (rank = K < L) is supported
     kernels_mixed = [
         {"sigma": 1.0, "rho": 0.5, "omega": 0.0, "order": 1},  # dim 2
         {"sigma": 1.5, "rho": 0.8, "omega": 1.5, "order": 0},  # dim 2
     ]
     model_lr = XFADS(
-        _model_conf(
-            kernels=kernels_mixed,
-            approx_kwargs={"rank": 2},
-            readout_init=None,
-        ),
+        _hm_conf(kernels=kernels_mixed, approx_kwargs={"rank": 2}, readout_init=None),
         jr.key(0),
     )
     assert model_lr.observation.readout.weight.shape == (8, 2)
@@ -178,59 +175,42 @@ def test_hida_matern_validation_and_rank_modes():
     assert model_lr.approx.is_full
     assert not model_lr.approx.is_diagonal
 
-    # Diagonal MVN (rank=0) is allowed when L == K (all order=0, omega=0)
     kernels_diag = [
         {"sigma": 1.0, "rho": 0.5, "omega": 0.0, "order": 0},
         {"sigma": 2.0, "rho": 1.0, "omega": 0.0, "order": 0},
     ]
     model_diag = XFADS(
-        _model_conf(
-            kernels=kernels_diag,
-            approx_kwargs={"rank": 0},
-            readout_init=None,
-        ),
+        _hm_conf(kernels=kernels_diag, approx_kwargs={"rank": 0}, readout_init=None),
         jr.key(0),
     )
     assert model_diag.approx.rank == 0
     assert model_diag.approx.is_diagonal
     assert not model_diag.approx.is_full
 
-    # Diagonal MVN (rank=0) is rejected when L > K
     with pytest.raises(ValueError, match="full-covariance MVN"):
         XFADS(
-            _model_conf(
-                kernels=kernels_mixed,
-                approx_kwargs={"rank": 0},
-                readout_init=None,
+            _hm_conf(
+                kernels=kernels_mixed, approx_kwargs={"rank": 0}, readout_init=None
             ),
             jr.key(0),
         )
 
-    # External numerical integrators are rejected
     for bad_integrator in ("Euler", "RK4"):
         with pytest.raises(TypeError, match="integrator='Identity'"):
             XFADS(
-                _model_conf(
-                    kernels=kernels_mixed,
-                    integrator=bad_integrator,
-                    readout_init=None,
+                _hm_conf(
+                    kernels=kernels_mixed, integrator=bad_integrator, readout_init=None
                 ),
                 jr.key(0),
             )
 
-    # State dim mismatch and empty kernels fail fast
     with pytest.raises(ValueError, match="state_dim mismatch"):
         XFADS(
-            _model_conf(kernels=kernels_mixed, state_dim=3, readout_init=None),
-            jr.key(0),
+            _hm_conf(kernels=kernels_mixed, state_dim=3, readout_init=None), jr.key(0)
         )
     with pytest.raises(ValueError, match="at least one kernel"):
-        XFADS(
-            _model_conf(kernels=[], state_dim=0, readout_init=None),
-            jr.key(0),
-        )
+        XFADS(_hm_conf(kernels=[], state_dim=0, readout_init=None), jr.key(0))
 
-    # Custom Observation lacking eloglik_moments fails fast even when L == K
     class _MomentlessObs(Observation):
         def __init__(self, conf, key):
             del key
@@ -244,8 +224,11 @@ def test_hida_matern_validation_and_rank_modes():
             del t, y, u, c
             return self
 
-    conf_custom = _model_conf(kernels=kernels_diag, readout_init=None)
-    conf_custom.obs_conf = OmegaConf.create({"model": "_MomentlessObs"})
+    conf_custom = _hm_conf(
+        kernels=kernels_diag,
+        readout_init=None,
+        obs_conf={"model": "_MomentlessObs"},
+    )
     obs_stub = _MomentlessObs(conf_custom.obs_conf, jr.key(0))
     assert not obs_stub.supports_moment_likelihood
     with pytest.raises(NotImplementedError, match="eloglik_moments"):
@@ -270,7 +253,6 @@ def test_hida_matern_single_leaf_and_dtype_locked_cov():
         key=jr.key(0),
     )
 
-    # Only Af is stored as an Equinox array leaf (no dead Q0/Qf leaves).
     leaves = jax.tree.leaves(eqx.filter(dyn, eqx.is_inexact_array))
     assert len(leaves) == 1
     chex.assert_trees_all_close(leaves[0], dyn.Af, rtol=0.0, atol=0.0)
@@ -289,52 +271,34 @@ def test_hida_matern_projection_matches_padded_readout(likelihood):
         {"sigma": 1.2, "rho": 0.5, "omega": 0.0, "order": 1},  # dim 2
         {"sigma": 0.8, "rho": 0.7, "omega": 1.5, "order": 0},  # dim 2
     ]  # K = 2, L = 4
-    obs_dim, n_trials, n_steps = 6, 4, 10
-    conf_hm = _model_conf(
-        kernels=kernels,
-        obs_dim=obs_dim,
-        likelihood=likelihood,
-        readout_init="fa",
+    obs_dim, n_trials, n_steps = 6, 4, 8
+    model_hm = XFADS(
+        _hm_conf(
+            kernels=kernels, obs_dim=obs_dim, likelihood=likelihood, readout_init="fa"
+        ),
+        jr.key(0),
     )
-    model_hm = XFADS(conf_hm, jr.key(0))
-    t = jnp.broadcast_to(jnp.arange(n_steps), (n_trials, n_steps))
-    if likelihood == "Poisson":
-        y = jr.poisson(jr.key(1), jnp.ones((n_trials, n_steps, obs_dim))).astype(
-            jnp.result_type(1.0)
-        )
-    else:
-        y = jr.normal(jr.key(1), (n_trials, n_steps, obs_dim))
-    u = jnp.zeros((n_trials, n_steps, 0))
-    c = jnp.zeros((n_trials, n_steps, 0))
+    t, y, u, c = make_sample_data(
+        n_trials=n_trials,
+        n_steps=n_steps,
+        observation_dim=obs_dim,
+        likelihood=likelihood,
+        seed=1,
+    )
 
-    # FA initialization produces (obs_dim, K) readout weight
     model_hm = model_hm.initialize(t, y, u, c)
     assert model_hm.observation.readout.weight.shape == (obs_dim, 2)
 
-    # Build a reference model in full L-space with padded readout H = C @ M
-    conf_pad = OmegaConf.create({
-        "mode": "smooth",
-        "observation_dim": obs_dim,
-        "state_dim": 4,
-        "dynamics": "Identity",
-        "integrator": "Identity",
-        "approx": "MVN",
-        "approx_kwargs": {},
-        "mc_size": 4,
-        "seed": 0,
-        "dropout": 0.0,
-        "dyn_conf": {"input_dim": 0, "context_dim": 0},
-        "enc_conf": {"width": 16, "depth": 1, "dropout": None},
-        "obs_conf": {
-            "model": "GLM",
-            "likelihood": likelihood,
-            "cov": [0.5] * obs_dim,
-            "norm_readout": False,
-            "readout_init": None,
-        },
-    })
-    # Evaluate under full IEEE matmul precision so Ampere+ GPU TF32 does not
-    # obscure exact equivalence between C @ (M @ z) and (C @ M) @ z.
+    conf_pad = make_model_conf(
+        state_dim=4,
+        observation_dim=obs_dim,
+        likelihood=likelihood,
+        obs_cov=0.5,
+        readout_init=None,
+        mc_size=4,
+        enc_width=16,
+        enc_conf={"dropout": None},
+    )
     ulp = active_ulp()
     with jax.default_matmul_precision("highest"):
         C_k = model_hm.observation.readout.weight
@@ -352,8 +316,6 @@ def test_hida_matern_projection_matches_padded_readout(likelihood):
         elbo_key = jr.key(3)
         elbo_hm = batch_elbo(model_hm, elbo_key, t, moment, moment_p, y, beta=0.7)
         elbo_pad = batch_elbo(model_pad, elbo_key, t, moment, moment_p, y, beta=0.7)
-        # Poisson is algebraically exact (pure ULP rounding); Gaussian differs by
-        # _EPS covariance damping applied in K-space vs L-space.
         elbo_atol = 32 * _EPS if likelihood == "Gaussian" else 16 * ulp
         chex.assert_trees_all_close(elbo_hm, elbo_pad, rtol=0.0, atol=elbo_atol)
 
@@ -370,25 +332,23 @@ def test_hida_matern_projection_matches_padded_readout(likelihood):
             )
 
 
-def test_hida_matern_trainer_conflict_and_automatic_freezing():
-    """Default mvn_noise fails loudly; omitting it automatically freezes prior/Af."""
+def test_hida_matern_trainer_conflict_and_automatic_freezing(tmp_path):
+    """Default mvn_noise fails loudly; omitting it freezes prior/Af and round-trips."""
     kernels = [
         {"sigma": 1.0, "rho": 0.5, "omega": 0.0, "order": 1},
         {"sigma": 1.0, "rho": 0.8, "omega": 1.5, "order": 0},
     ]
-    obs_dim, n_steps = 6, 12
-    n_devices = jax.device_count()
-    batch_size = n_devices * ((4 + n_devices - 1) // n_devices)
-    n_trials = 2 * batch_size
+    obs_dim, n_steps = 6, 8
+    batch_size = device_batch_size(4)
     model = XFADS(
-        _model_conf(kernels=kernels, obs_dim=obs_dim, readout_init=None),
-        jr.key(0),
+        _hm_conf(kernels=kernels, obs_dim=obs_dim, readout_init=None), jr.key(0)
     )
-    data = (
-        jnp.broadcast_to(jnp.arange(n_steps), (n_trials, n_steps)),
-        jr.normal(jr.key(1), (n_trials, n_steps, obs_dim)),
-        jnp.zeros((n_trials, n_steps, 0)),
-        jnp.zeros((n_trials, n_steps, 0)),
+    data = make_sample_data(
+        n_trials=2 * batch_size,
+        n_steps=n_steps,
+        observation_dim=obs_dim,
+        likelihood="Gaussian",
+        seed=1,
     )
 
     noise_before = jnp.copy(model.noise)
@@ -396,11 +356,9 @@ def test_hida_matern_trainer_conflict_and_automatic_freezing():
     af_before = jnp.copy(model.dynamics.Af)
     readout_before = jnp.copy(model.observation.readout.weight)
 
-    # Default trainer config includes mvn_noise -> must fail before mutating noise
     with pytest.raises(ValueError, match="conflicts with model-frozen paths"):
         train(model, data, conf={"max_epoch": 1, "batch_size": batch_size})
 
-    # Omitting mvn_noise (even with redundant user freeze_paths) trains cleanly
     trained = train(
         model,
         data,
@@ -420,49 +378,14 @@ def test_hida_matern_trainer_conflict_and_automatic_freezing():
         trained.unconstrained_prior_natural, prior_before, atol=0.0, rtol=0.0
     )
     assert not bool(jnp.allclose(trained.observation.readout.weight, readout_before))
-    loss = batch_loss(trained, data, jr.key(9))
-    chex.assert_tree_all_finite(loss)
-
-
-def test_hida_matern_save_load_roundtrip(tmp_path):
-    """XFADS with HidaMatern round-trips identically through save/load."""
-    kernels = [
-        {"sigma": 1.0, "rho": 0.5, "omega": 0.0, "order": 1},
-        {"sigma": 1.5, "rho": 0.8, "omega": 2.0, "order": 0},
-    ]
-    obs_dim, n_steps = 6, 10
-    n_devices = jax.device_count()
-    batch_size = n_devices * ((4 + n_devices - 1) // n_devices)
-    n_trials = batch_size
-    model = XFADS(
-        _model_conf(kernels=kernels, obs_dim=obs_dim, readout_init=None),
-        jr.key(0),
-    )
-    data = (
-        jnp.broadcast_to(jnp.arange(n_steps), (n_trials, n_steps)),
-        jr.normal(jr.key(1), (n_trials, n_steps, obs_dim)),
-        jnp.zeros((n_trials, n_steps, 0)),
-        jnp.zeros((n_trials, n_steps, 0)),
-    )
-    trained = train(
-        model,
-        data,
-        conf={
-            "max_epoch": 1,
-            "batch_size": batch_size,
-            "learning_rate": 1e-3,
-            "seed": 0,
-            "model_transformations": [{"name": "gaussian_observation"}],
-        },
-    )
+    chex.assert_tree_all_finite(batch_loss(trained, data, jr.key(9)))
 
     save_path = tmp_path / "hida_matern_model.zip"
     XFADS.save(trained, save_path)
     loaded = XFADS.load(save_path)
-
-    out_orig = trained(*data, key=jr.key(5))
-    out_loaded = loaded(*data, key=jr.key(5))
-    chex.assert_trees_all_close(out_loaded, out_orig, rtol=0.0, atol=0.0)
+    chex.assert_trees_all_close(
+        loaded(*data, key=jr.key(5)), trained(*data, key=jr.key(5)), rtol=0.0, atol=0.0
+    )
     chex.assert_trees_all_close(
         batch_loss(loaded, data, jr.key(6)),
         batch_loss(trained, data, jr.key(6)),

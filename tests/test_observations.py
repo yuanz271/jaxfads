@@ -1,6 +1,6 @@
 import chex
 import pytest
-from conftest import MockDynamics  # noqa: F401 - class registration side-effect
+from conftest import make_model_conf
 from jax import numpy as jnp
 from jax import random as jrnd
 from omegaconf import OmegaConf
@@ -248,25 +248,17 @@ def test_observation_moment_likelihood_dispatch_and_approx_forwarding():
             del t, y, u, c
             return self
 
-    def _base_conf(obs_conf):
-        return OmegaConf.create({
-            "mode": "smooth",
-            "observation_dim": 3,
-            "state_dim": 2,
-            "dynamics": "Identity",
-            "integrator": "Identity",
-            "approx": "MVN",
-            "approx_kwargs": {},
-            "mc_size": 2,
-            "seed": 0,
-            "dropout": 0.0,
-            "dyn_conf": {"input_dim": 0, "context_dim": 0},
-            "enc_conf": {"width": 8, "depth": 1, "dropout": None},
-            "obs_conf": obs_conf,
-        })
-
     # Momentless Observation works with identity dynamics via eloglik fallback.
-    model_fb = XFADS(_base_conf({"model": "_FallbackObs"}), jrnd.key(0))
+    model_fb = XFADS(
+        make_model_conf(
+            observation_dim=3,
+            state_dim=2,
+            mc_size=2,
+            enc_conf={"dropout": None},
+            obs_conf={"model": "_FallbackObs"},
+        ),
+        jrnd.key(0),
+    )
     assert not model_fb.observation.supports_moment_likelihood
     with pytest.raises(NotImplementedError, match="eloglik_moments"):
         model_fb.observation.eloglik_moments(
@@ -284,13 +276,15 @@ def test_observation_moment_likelihood_dispatch_and_approx_forwarding():
 
     # Moment-capable GLM uses supports_moment_likelihood and honors passed approx.
     model_glm = XFADS(
-        _base_conf({
-            "model": "GLM",
-            "likelihood": "Gaussian",
-            "cov": [0.5] * 3,
-            "norm_readout": False,
-            "readout_init": None,
-        }),
+        make_model_conf(
+            observation_dim=3,
+            state_dim=2,
+            likelihood="Gaussian",
+            obs_cov=0.5,
+            readout_init=None,
+            mc_size=2,
+            enc_conf={"dropout": None},
+        ),
         jrnd.key(0),
     )
     assert model_glm.observation.supports_moment_likelihood

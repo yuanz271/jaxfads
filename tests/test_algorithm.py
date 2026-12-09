@@ -22,20 +22,12 @@ from jax import random as jr
 from jaxfads import core
 from jaxfads.base import Dynamics
 from jaxfads.core import expected_predictive_moment
+from jaxfads.dynamics import Identity
 from jaxfads.vi import elbo
 
 # -----------------------------------------------------------------------------
 # Filtering / smoothing shape + finiteness
 # -----------------------------------------------------------------------------
-
-
-class _Identity(Dynamics):
-    def __init__(self, state_dim: int):
-        self.conf = SimpleNamespace(state_dim=state_dim)
-
-    def eval(self, z, u, c, *, key=None):
-        del u, c, key
-        return z
 
 
 class _DummyModel:
@@ -44,8 +36,9 @@ class _DummyModel:
     def __init__(self, approx, state_dim: int, mc_size: int = 1, cov: float = 1.0):
         self.approx = approx
         self.conf = SimpleNamespace(mc_size=mc_size)
-        self.transition = _Identity(state_dim)
-        self.backward = _Identity(state_dim)
+        ident = Identity(SimpleNamespace(state_dim=state_dim), key=jr.key(0))
+        self.transition = ident
+        self.backward = ident
         self.noise = approx.free_from_kw(scale=cov)
 
     def prior_natural(self):
