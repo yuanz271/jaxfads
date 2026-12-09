@@ -141,6 +141,26 @@ def test_causal_zero_beta_reduces_to_alpha_filter(diag):
     chex.assert_trees_all_close(moment_p, check_moment_p, atol=1e-6)
 
 
+def test_nofilt_shapes_and_finite():
+    """core.nofilt passes alpha straight through with valid shapes and finiteness."""
+    from jaxfads.distributions import MVN
+
+    state_dim, T = 3, 6
+    approx = MVN(dim=state_dim, rank=state_dim)
+    model = _DummyModel(approx, state_dim, mc_size=2)
+    param_dim = approx.param_size()
+    alpha = jnp.vstack([model.prior_natural()] * T)
+    u = jnp.zeros((T, 0))
+    c = jnp.zeros((T, 0))
+
+    nature, moment, moment_p = core.nofilt(model, jr.key(1), jnp.arange(T), alpha, u, c)
+
+    for arr in (nature, moment, moment_p):
+        chex.assert_shape(arr, (T, param_dim))
+        chex.assert_tree_all_finite(arr)
+    chex.assert_trees_all_close(nature, alpha, atol=1e-6)
+
+
 # -----------------------------------------------------------------------------
 # Paper semantics: Eq (4) predictive moment and Eq (12) expected predictive moment
 # -----------------------------------------------------------------------------

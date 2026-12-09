@@ -1,4 +1,5 @@
 import chex
+import equinox as eqx
 import jax
 import numpy as np
 import optax
@@ -372,3 +373,55 @@ def test_batch_elbo_accepts_1d_times(gaussian_model_conf, gaussian_sample_data):
     elbo_1d = batch_elbo(model, elbo_key, t_1d, moment, moment_p, y, beta=0.8)
     elbo_2d = batch_elbo(model, elbo_key, t_2d, moment, moment_p, y, beta=0.8)
     chex.assert_trees_all_close(elbo_1d, elbo_2d, rtol=1e-6, atol=1e-6)
+
+
+def test_train_applies_regularizer(model_conf, trainer_config, sample_data):
+    """A regularizer passed to ``train`` is wired into the optimized loss."""
+
+    def strong_reg(m):
+        return 1e2 * jnp.sum(m.noise**2)
+
+    def fresh_model():
+        return XFADS(model_conf, jrnd.key(0)).initialize(*sample_data)
+
+    base = train(fresh_model(), sample_data, conf=trainer_config)
+    reg = train(fresh_model(), sample_data, conf=trainer_config, regularizer=strong_reg)
+    assert jnp.any(base.noise != reg.noise)
+
+
+def test_train_with_param_schedule_anneals_noise(
+    model_conf, trainer_config, sample_data
+):
+    """``train(..., param_schedule=...)`` drives noise on schedule when frozen."""
+    model = XFADS(model_conf, jrnd.key(0)).initialize(*sample_data)
+    approx = model.approx
+    total_steps = trainer_config.max_epoch * (
+        sample_data[0].shape[0] // trainer_config.batch_size
+    )
+    decay = optax.exponential_decay(2.0, total_steps - 1, 0.01 / 2.0, end_value=0.01)
+
+    def schedule(m, step):
+        return eqx.tree_at(lambda x: x.noise, m, approx.free_from_kw(scale=decay(step)))
+
+    trainer_config.freeze_paths = ["noise"]
+    trained = train(model, sample_data, conf=trainer_config, param_schedule=schedule)
+
+    expected_final = approx.free_from_kw(scale=0.01)
+    assert jnp.allclose(trained.noise, expected_final, atol=1e-5)
+
+
+def test_param_schedule_without_freeze_paths_gets_fought_by_optimizer(
+    model_conf, trainer_config, sample_data
+):
+    """Without ``freeze_paths``, optimizer updates perturb scheduled ``noise``."""
+    model = XFADS(model_conf, jrnd.key(0)).initialize(*sample_data)
+    approx = model.approx
+
+    def schedule(m, step):
+        del step
+        return eqx.tree_at(lambda x: x.noise, m, approx.free_from_kw(scale=1.0))
+
+    trainer_config.freeze_paths = []
+    trained = train(model, sample_data, conf=trainer_config, param_schedule=schedule)
+    expected = approx.free_from_kw(scale=1.0)
+    assert not jnp.allclose(trained.noise, expected, atol=1e-5)
