@@ -2,39 +2,40 @@
 
 ## Unreleased
 
+## 0.13.0
+
 * **Bug fix (Gaussian ELBO):** Fixed `Gaussian.eloglik_moments` to compute the
   exact expected log-likelihood `E_q[log p(y | z)]` via `quadratic_diag(C, cov)`
   rather than the marginalized log-density `log E_q[p(y | z)]`, restoring a
   valid ELBO and matching `GaussianObservationMstep`.
+* **Bug fix (initial-state KL):** Fixed `core._site_filter` (used by `filter`,
+  `smooth`, and `causal`), `core.nofilt`, and internal `core._bismooth` so
+  `moment_p[0]` is the initial-state prior `p(z_1)` rather than the `t=1`
+  posterior, restoring `KL(q(z_1) || p(z_1))` in the ELBO.
 * **Bug fix (missing observations):** Masked non-finite entries in `y` inside
   `Poisson.eloglik_moments` and `Gaussian.eloglik_moments` so missing
   observations no longer produce `NaN` ELBO or gradients.
 * Fixed `MVN.natural_to_moment` to use the same damped precision `J + _EPS * I`
   for both `mean` and `cov`, updated `MVN.free_from_kw` to respect the active
-  default float dtype (`jnp.result_type(1.0)`), and fixed `core._bismooth`'s
-  initial `moment_p[0]` to use `nature_prior`.
+  default float dtype (`jnp.result_type(1.0)`), and removed redundant
+  intermediate `_EPS` damping in `MVN.moment_to_natural` and
+  `MVN.moment_to_canon`.
+* Added `Observation.eloglik_moments(t, mean, cov, y)`, the derived read-only
+  `Observation.supports_moment_likelihood` property, `Observation.validate_approx(approx)`
+  (replacing private `obs_conf._approx_name` injection), and
+  `base.MomentUnpackable`; updated `XFADS.latent_moments` / `XFADS.eloglik` to
+  honor the passed `approx` consistently.
+* Added public read-only `MVN.rank`, `MVN.is_full`, `MVN.is_diagonal`,
+  `MVN.cov_to_free(cov)`, and value `__eq__`/`__hash__` on `MVN` and
+  `Integrator` subclasses (enabling native `eqx.tree_equal` on saved/loaded
+  `XFADS` models); migrated cross-module callers off private `MVN._layout` /
+  `MVN._rank`.
 * Extracted `EpochHandler` into `jaxfads.training.handlers`, unified config
   registration with `register_model_transformation` and `register_likelihood`,
+  simplified `HidaMatern` kernel specification (`_KernelSpec`) and assembly,
   and marked `jaxfads.ilqr` as an internal utility.
-* Added value `__eq__`/`__hash__` to `MVN` and `Integrator` subclasses (so
-  `eqx.tree_equal` works on saved/loaded `XFADS` models), added
-  `MVN.cov_to_free(cov)`, removed redundant intermediate `_EPS` damping in
-  `MVN.moment_to_natural` and `MVN.moment_to_canon`, added
-  `base.MomentUnpackable`, and replaced private `obs_conf._approx_name`
-  injection with `Observation.validate_approx(approx)`.
-* Fixed `core._site_filter` (used by `filter`, `smooth`, and `causal`) and
-  `core.nofilt` so `moment_p[0]` is the initial-state prior `p(z_1)` rather
-  than the `t=1` posterior, restoring the `KL(q(z_1) || p(z_1))` term in the
-  ELBO.
-* Added `Observation.eloglik_moments(t, mean, cov, y)` and the derived
-  read-only `Observation.supports_moment_likelihood` property to replace
-  `hasattr`-based dispatch in `XFADS`, and updated `XFADS.latent_moments` /
-  `XFADS.eloglik` to honor the passed `approx` consistently.
-* Added public read-only `MVN.rank`, `MVN.is_full`, and `MVN.is_diagonal`
-  properties and migrated cross-module callers (`HidaMatern`, `MVNNoiseMstep`)
-  off private `MVN._layout` / `MVN._rank` attributes.
-* Simplified `HidaMatern` kernel specification (`_KernelSpec`) and system
-  assembly, and locked `prior_and_noise_cov()` output dtype to `Af.dtype`.
+* Fixed mathematical notation, Quickstart configuration (`dropout`), and code
+  consistency across `README.md` and `docs/`.
 
 ## 0.12.0
 
