@@ -15,6 +15,7 @@ from jaxfads.observations import (
     _LIKELIHOODS,
     GLM,
     Gaussian,
+    estimate_gaussian_obs_cov,
     quadratic_diag,
     register_likelihood,
 )
@@ -124,7 +125,7 @@ def test_poisson_fa_initialize_scales_weight_to_lograte_space(n_steps):
     poisson_init = poisson_obs.initialize(t, y, u, c)
 
     g_conf = _gaussian_conf(latent_dim, obs_dim, n_steps=n_steps)
-    g_conf.cov = [0.0] * obs_dim
+    g_conf.readout_init_conf = {"obs_noise_var": 0.0}
     count_init = GLM(g_conf, jrnd.key(0)).initialize(t, y, u, c)
 
     mean_rate = jnp.mean(y, axis=(0, 1))
@@ -395,3 +396,80 @@ def test_register_likelihood_enables_custom_glm_likelihood(monkeypatch):
         jnp.asarray(0), jnp.zeros((2,)), jnp.eye(2), jnp.zeros((3,))
     )
     chex.assert_trees_all_close(ll, jnp.asarray(42.0))
+
+
+def test_estimate_gaussian_obs_cov_recovers_heteroscedastic_noise():
+    """Model-free lag-1/2 nugget recovers per-channel R on noisy oscillations."""
+    key = jrnd.key(42)
+    n_trials, n_steps, obs_dim = 64, 200, 4
+    dt = 0.05
+    t_grid = jnp.arange(n_steps) * dt
+    phases = jrnd.uniform(key, (n_trials, 1), maxval=2.0 * jnp.pi)
+    z = jnp.sqrt(2.0) * jnp.stack(
+        [jnp.cos(t_grid[None, :] + phases), jnp.sin(t_grid[None, :] + phases)], axis=-1
+    )
+    C = jnp.array([[1.0, 0.0], [0.0, 1.0], [0.7, 0.7], [0.7, -0.7]])
+    r_true = jnp.array([0.25, 1.0, 4.0, 9.0])
+    noise = jrnd.normal(jrnd.key(43), (n_trials, n_steps, obs_dim)) * jnp.sqrt(r_true)
+    y = z @ C.T + noise
+
+    r_est = estimate_gaussian_obs_cov(y)
+    chex.assert_shape(r_est, (obs_dim,))
+    chex.assert_trees_all_close(r_est, r_true, rtol=0.1, atol=0.1)
+
+    # Also verify Gaussian.initialize and GLM.initialize propagate model-free R
+    # even when conf.cov starts badly miscalibrated.
+    conf = _gaussian_conf(latent_dim=2, observation_dim=obs_dim)
+    conf.cov = [1e-3] * obs_dim
+    glm = GLM(conf, jrnd.key(0))
+    t = jnp.broadcast_to(jnp.arange(n_steps), (n_trials, n_steps))
+    u = jnp.zeros((n_trials, n_steps, 0))
+    c = jnp.zeros((n_trials, n_steps, 0))
+    glm_init = glm.initialize(t, y, u, c)
+    chex.assert_trees_all_close(glm_init.likelihood.cov(), r_true, rtol=0.1, atol=0.1)
+
+    # FA readout should subtract the model-free R (not stale conf.cov=1e-3),
+    # yielding much closer loading scale than zero-noise PCA.
+    conf_pca = _gaussian_conf(latent_dim=2, observation_dim=obs_dim)
+    conf_pca.readout_init_conf = {"obs_noise_var": 0.0}
+    glm_pca = GLM(conf_pca, jrnd.key(0)).initialize(t, y, u, c)
+    true_norm = float(jnp.linalg.norm(C))
+    err_mf = abs(float(jnp.linalg.norm(glm_init.readout.weight)) - true_norm)
+    err_pca = abs(float(jnp.linalg.norm(glm_pca.readout.weight)) - true_norm)
+    assert err_mf < 0.25 * err_pca
+
+
+def test_gaussian_initialize_handles_missing_and_short_sequences():
+    """Model-free R init handles NaNs, all-NaN channels, T==2, and T==1 safely."""
+    obs_dim = 3
+    conf = _gaussian_conf(latent_dim=1, observation_dim=obs_dim)
+    conf.cov = [0.5, 0.5, 0.5]
+    g = Gaussian(conf, jrnd.key(0))
+
+    # T == 1: no-op
+    y1 = jrnd.normal(jrnd.key(1), (4, 1, obs_dim)) * 3.0
+    g1 = g.initialize(jnp.zeros((4, 1)), y1, jnp.zeros((4, 1, 0)), jnp.zeros((4, 1, 0)))
+    chex.assert_trees_all_close(g1.cov(), g.cov())
+
+    # T == 2: Rice difference fallback
+    y2 = jrnd.normal(jrnd.key(2), (256, 2, obs_dim)) * 2.0
+    g2 = g.initialize(
+        jnp.broadcast_to(jnp.arange(2), (256, 2)),
+        y2,
+        jnp.zeros((256, 2, 0)),
+        jnp.zeros((256, 2, 0)),
+    )
+    chex.assert_trees_all_close(g2.cov(), jnp.full((obs_dim,), 4.0), rtol=0.2)
+
+    # Missing entries + one completely NaN channel keeps prior on dead channel
+    y_nan = jrnd.normal(jrnd.key(3), (64, 20, obs_dim)) * 2.0
+    y_nan = y_nan.at[:, :, 2].set(jnp.nan).at[0, 5, 0].set(jnp.nan)
+    gn = g.initialize(
+        jnp.broadcast_to(jnp.arange(20), (64, 20)),
+        y_nan,
+        jnp.zeros((64, 20, 0)),
+        jnp.zeros((64, 20, 0)),
+    )
+    chex.assert_tree_all_finite(gn.cov())
+    chex.assert_trees_all_close(gn.cov()[:2], jnp.full((2,), 4.0), rtol=0.2)
+    chex.assert_trees_all_close(gn.cov()[2], g.cov()[2])

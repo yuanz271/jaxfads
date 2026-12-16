@@ -304,6 +304,17 @@ Gaussian covariance parameter. During every minibatch's existing pre-optimizer
 ELBO forward pass, it derives the statistic from the same posterior moments and
 applies it after the optimizer, without an extra inference pass.
 
+**Model-free initialization (`Gaussian.initialize`):** calling
+`model.initialize(*data)` estimates per-channel diagonal `R` directly from `y`
+via `estimate_gaussian_obs_cov` (a lag-1/2 autocovariance nugget estimator for
+`T >= 3`, falling back to the Rice first-difference estimator for `T == 2`,
+with missing-value masking), independent of the latent dynamics. `GLM.initialize`
+then passes that per-channel `R` estimate into the default `"fa"` readout
+initializer unless `obs_conf.readout_init_conf.obs_noise_var` is explicitly set.
+To keep the model-free `R` fixed throughout training, omit
+`gaussian_observation` from `model_transformations` and add
+`"observation.likelihood.unconstrained_cov"` to `freeze_paths`.
+
 ### MVN process-noise update
 
 The transition/process-noise covariance `Q` (`model.noise`) is controlled by
