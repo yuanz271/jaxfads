@@ -53,7 +53,7 @@ DEFAULT_TRAINER_CONFIG = DictConfig({
     # be supplied separately for custom policies.
     "model_transformations": [
         {"name": "gaussian_observation"},
-        {"name": "mvn_noise", "q_scale": 1.0, "q_prior_fraction": 0.1},
+        {"name": "mvn_noise", "q_scale": 0.01, "q_prior_fraction": 0.0},
     ],
     # Optional list of dot-separated attribute paths to freeze.
     # Example: ["noise", "unconstrained_prior_natural"]

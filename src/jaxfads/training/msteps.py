@@ -87,10 +87,23 @@ class GaussianObservationMstep:
 @register_model_transformation("mvn_noise")
 @dataclass(frozen=True)
 class MVNNoiseMstep:
-    """Apply an isotropic Q prior and update Q from predictive moments."""
+    """Update process-noise covariance Q via the exact Gaussian EM/MM step.
 
-    q_scale: float = 1.0
-    q_prior_fraction: float = 0.1
+    Given posterior moments ``(m_t, P_t)`` and predictive marginal moments
+    ``(m_{f,t}, P_pred_t)`` with ``P_pred_t = P_{f,t} + Q``, computes the exact
+    second moment of ``z_t - f(z_{t-1})`` under the Gaussian joint of
+    ``(f(z_{t-1}), z_t)``:
+
+        K_q = Q @ P_pred_t^{-1}
+        e_t = K_q @ (m_t - m_{f,t})
+        Q_hat = mean[ e_t e_t^T + K_q P_t K_q^T + (Q - K_q Q) ]
+
+    which monotonically decreases ``mean KL(q(z_t) || p_Q(z_t))`` and matches
+    its exact stationary points.
+    """
+
+    q_scale: float = 0.01
+    q_prior_fraction: float = 0.0
     update_rate: float = 1.0
 
     def __post_init__(self):
@@ -122,19 +135,44 @@ class MVNNoiseMstep:
         mean_t, cov_t = unpack(moment[:, 1:])
         mean_f, cov_pred = unpack(predictive_moment[:, 1:])
         _, q = approx.unpack(approx.canon_to_moment(approx.free_to_canon(model.noise)))
-        cov_f = cov_pred - q
-        cov_f = 0.5 * (cov_f + jnp.swapaxes(cov_f, -1, -2))
         residual = mean_t - mean_f
-        raw = jnp.einsum("...i,...j->...ij", residual, residual) + cov_t + cov_f
-        q_hat = jnp.mean(raw, axis=(0, 1))
-        d = q_hat.shape[-1]
-        prior = self.q_scale * jnp.eye(d, dtype=q_hat.dtype)
-        cov = (q_hat + self.q_prior_fraction * prior) / (1.0 + self.q_prior_fraction)
-        cov = _ema(q, cov, self.update_rate)
+        d = residual.shape[-1]
+
         if approx.is_diagonal:
-            cov = jnp.diag(jnp.maximum(jnp.diagonal(cov), _EPS))
+            q_diag = jnp.diagonal(q)
+            cov_t_diag = jnp.diagonal(cov_t, axis1=-2, axis2=-1)
+            cov_pred_diag = jnp.maximum(
+                jnp.diagonal(cov_pred, axis1=-2, axis2=-1), _EPS
+            )
+            k_q = q_diag / cov_pred_diag
+            e_tilde = k_q * residual
+            raw_diag = e_tilde**2 + (k_q**2) * cov_t_diag + q_diag * (1.0 - k_q)
+            q_hat_diag = jnp.mean(raw_diag, axis=(0, 1))
+            prior_diag = jnp.full((d,), self.q_scale, dtype=q_hat_diag.dtype)
+            cov_diag = (q_hat_diag + self.q_prior_fraction * prior_diag) / (
+                1.0 + self.q_prior_fraction
+            )
+            cov_diag = _ema(q_diag, cov_diag, self.update_rate)
+            cov = jnp.diag(jnp.maximum(cov_diag, _EPS))
         else:
+            cov_pred = 0.5 * (cov_pred + jnp.swapaxes(cov_pred, -1, -2))
+            # Solve P_pred @ X = Q => K_q = Q @ P_pred^{-1} = X^T
+            x = jnp.linalg.solve(cov_pred, jnp.broadcast_to(q, cov_pred.shape))
+            k_q = jnp.swapaxes(x, -1, -2)
+            e_tilde = jnp.einsum("...ij,...j->...i", k_q, residual)
+            mean_term = jnp.einsum("...i,...j->...ij", e_tilde, e_tilde)
+            cond_var = jnp.einsum("...ij,...jk,...lk->...il", k_q, cov_t, k_q) + (
+                q - jnp.einsum("...ij,...jk->...ik", k_q, q)
+            )
+            q_hat = jnp.mean(mean_term + cond_var, axis=(0, 1))
+            q_hat = 0.5 * (q_hat + q_hat.T)
+            prior = self.q_scale * jnp.eye(d, dtype=q_hat.dtype)
+            cov = (q_hat + self.q_prior_fraction * prior) / (
+                1.0 + self.q_prior_fraction
+            )
+            cov = _ema(q, cov, self.update_rate)
             cov = _project_psd(cov, _EPS)
+
         free = approx.cov_to_free(cov)
         return eqx.tree_at(lambda leaf: leaf.noise, model, free)
 

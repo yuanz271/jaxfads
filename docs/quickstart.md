@@ -68,7 +68,7 @@ trainer_conf = OmegaConf.create(
         "batch_size": 16,
         "model_transformations": [
             {"name": "gaussian_observation"},
-            {"name": "mvn_noise", "q_scale": 1.0, "q_prior_fraction": 0.1},
+            {"name": "mvn_noise", "q_scale": 0.01, "q_prior_fraction": 0.0},
         ],
         "freeze_paths": [],
     }

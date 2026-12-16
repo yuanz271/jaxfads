@@ -175,11 +175,90 @@ def test_mvn_noise_mstep_matches_fractional_q_prior(gaussian_model_conf, rank):
     _mean, q_updated = approx.unpack(
         approx.canon_to_moment(approx.free_to_canon(updated.noise))
     )
-    q_hat = jnp.outer(mean_t - mean_f, mean_t - mean_f) + cov_t + cov_f
+    cov_pred = cov_f + q
+    k_q = q @ jnp.linalg.inv(cov_pred)
+    e_tilde = k_q @ (mean_t - mean_f)
+    q_hat = jnp.outer(e_tilde, e_tilde) + k_q @ cov_t @ k_q.T + (q - k_q @ q)
     expected = (q_hat + 0.5 * 0.25 * jnp.eye(d)) / 1.5
     if rank == 0:
         expected = jnp.diag(jnp.diagonal(expected))
     chex.assert_trees_all_close(q_updated, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+def test_mvn_noise_mstep_exact_em_fixed_point_and_kl_monotonicity(
+    gaussian_model_conf, rank
+):
+    """Exact EM leaves Q invariant at balanced residuals and monotonically lowers KL."""
+    d = 3
+    gaussian_model_conf.state_dim = d
+    gaussian_model_conf.approx_kwargs = {"rank": rank}
+    q_true = 1e-3 * jnp.eye(d)
+    model = MVNNoiseMstep(q_scale=1e-3, q_prior_fraction=0.0).initialize(
+        XFADS(gaussian_model_conf, jrnd.key(0)), key=jrnd.key(1)
+    )
+    approx = model.approx
+
+    # 1. Fixed point with P_f >> Q: E[r r^T] = P_pred - P_t => Q_new == Q
+    cov_f = 0.5 * jnp.eye(d)
+    cov_t = 0.05 * jnp.eye(d)
+    cov_pred = cov_f + q_true
+    # Construct 2*d symmetric residual samples with mean outer product == cov_pred - cov_t
+    delta_diag = jnp.sqrt(jnp.diagonal(cov_pred - cov_t))
+    residuals = jnp.concatenate(
+        [jnp.diag(delta_diag) * jnp.sqrt(d), -jnp.diag(delta_diag) * jnp.sqrt(d)],
+        axis=0,
+    )  # (2d, d)
+    zeros = jnp.zeros((2 * d, d))
+    pack_b = jax.vmap(approx.pack, in_axes=(0, None))
+    posterior = jnp.stack([pack_b(zeros, cov_t), pack_b(residuals, cov_t)], axis=1)
+    predictive = jnp.stack([pack_b(zeros, cov_pred), pack_b(zeros, cov_pred)], axis=1)
+
+    plugin = MVNNoiseMstep(q_scale=1e-3, q_prior_fraction=0.0)
+    updated = plugin(
+        model,
+        (None, None, None, None),
+        (jnp.zeros_like(posterior), posterior, predictive),
+        key=jrnd.key(2),
+    )
+    _, q_updated = approx.unpack(
+        approx.canon_to_moment(approx.free_to_canon(updated.noise))
+    )
+    chex.assert_trees_all_close(q_updated, q_true, rtol=1e-3, atol=1e-6)
+
+    # 2. Strict KL monotonicity across miscalibrated Q_old (with non-diagonal covs for full)
+    if rank == 0:
+        p_t = jnp.diag(jnp.array([0.04, 0.08, 0.12]))
+        p_f = jnp.diag(jnp.array([0.2, 0.3, 0.4]))
+    else:
+        a = jnp.array([[0.3, 0.1, -0.05], [0.0, 0.4, 0.15], [0.0, 0.0, 0.35]])
+        b = jnp.array([[0.5, -0.1, 0.2], [0.0, 0.6, -0.1], [0.0, 0.0, 0.45]])
+        p_t = a @ a.T
+        p_f = b @ b.T
+    r_samples = jrnd.normal(jrnd.key(3), (16, d)) * 0.2
+    zeros_16 = jnp.zeros((16, d))
+    post_m = jnp.stack([pack_b(zeros_16, p_t), pack_b(r_samples, p_t)], axis=1)
+
+    def _mean_kl(q_mat):
+        pred_m = pack_b(zeros_16, p_f + q_mat)
+        return float(jnp.mean(jax.vmap(approx.kl)(post_m[:, 1], pred_m)))
+
+    for mult in (0.1, 1.0, 10.0, 100.0):
+        q_old = (mult * 1e-2) * jnp.eye(d)
+        m_old = eqx.tree_at(lambda m: m.noise, model, approx.cov_to_free(q_old))
+        pred_old = jnp.stack(
+            [pack_b(zeros_16, p_f + q_old), pack_b(zeros_16, p_f + q_old)], axis=1
+        )
+        m_new = plugin(
+            m_old,
+            (None, None, None, None),
+            (jnp.zeros_like(post_m), post_m, pred_old),
+            key=jrnd.key(4),
+        )
+        _, q_new = approx.unpack(
+            approx.canon_to_moment(approx.free_to_canon(m_new.noise))
+        )
+        assert _mean_kl(q_new) <= _mean_kl(q_old) + 1e-6
 
 
 @pytest.mark.parametrize("q_scale", [0.0, -1.0, float("nan"), float("inf")])
@@ -234,6 +313,15 @@ def test_mvn_noise_mstep_ema_averages_covariance_space(gaussian_model_conf, rank
         approx.pack(jnp.zeros(d), 2.0 * current),
         approx.pack(jnp.zeros(d), 2.0 * current),
     ))[None]
+    direct = MVNNoiseMstep(q_scale=1.0, q_prior_fraction=0.0, update_rate=1.0)(
+        model,
+        (None, None, None, None),
+        (jnp.zeros_like(posterior), posterior, predictive),
+        key=jrnd.key(2),
+    )
+    _, target = approx.unpack(
+        approx.canon_to_moment(approx.free_to_canon(direct.noise))
+    )
     updated = MVNNoiseMstep(q_scale=1.0, q_prior_fraction=0.0, update_rate=0.25)(
         model,
         (None, None, None, None),
@@ -241,7 +329,7 @@ def test_mvn_noise_mstep_ema_averages_covariance_space(gaussian_model_conf, rank
         key=jrnd.key(2),
     )
     _, q = approx.unpack(approx.canon_to_moment(approx.free_to_canon(updated.noise)))
-    expected = 0.75 * current + 0.25 * (2.0 * current)
+    expected = 0.75 * current + 0.25 * target
     chex.assert_trees_all_close(q, expected, atol=1e-5)
 
 

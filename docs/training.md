@@ -81,7 +81,7 @@ trainer_conf = OmegaConf.create(
         batch_size=64,
         model_transformations=[
             {"name": "gaussian_observation"},
-            {"name": "mvn_noise", "q_scale": 1.0, "q_prior_fraction": 0.1},
+            {"name": "mvn_noise", "q_scale": 0.01, "q_prior_fraction": 0.0},
         ],
     )
 )
@@ -326,30 +326,34 @@ $$
 Q_{\mathrm{prior}} = Q_{\mathrm{init}} = q_{\mathrm{scale}} I.
 $$
 
-On each transform call, it reconstructs the noise-free predictive covariance
-for the current MVN representation by subtracting the `Q` that produced the
-predictive output:
+On each transform call, it computes the exact Gaussian EM/MM second moment of
+the transition noise $z_t - f(z_{t-1})$ under the moment-matched joint of
+$(f(z_{t-1}), z_t)$ using posterior moments $(m_t, P_t)$ and predictive
+marginal moments $(m_{f,t}, \bar P_t)$ (where $\bar P_t = P_{f,t} + Q$) for
+$t \ge 2$:
 
 $$
-P_{f,t} = P_{\mathrm{pred},t} - Q.
+K_{q,t} = Q \bar P_t^{-1},
+\qquad
+\tilde e_t = K_{q,t}(m_t - m_{f,t}),
 $$
-
-Using posterior moments $(m_t, P_t)$ and noise-free predictive moments
-$(m_{f,t}, P_{f,t})$ for $t \ge 2$, it forms the residual covariance estimate:
 
 $$
 \widehat Q
 = \operatorname{mean}_{n,\,t \ge 2}
 \Big[
-(m_{n,t} - m_{f,n,t})(m_{n,t} - m_{f,n,t})^\mathsf{T}
-+ P_{n,t}
-+ P_{f,n,t}
-\Big],
+\tilde e_{n,t}\tilde e_{n,t}^\mathsf{T}
++ K_{q,n,t} P_{n,t} K_{q,n,t}^\mathsf{T}
++ (Q - K_{q,n,t} Q)
+\Big].
 $$
 
-(a lag-1 mean-field upper bound that omits the unstored cross-covariance
-$\operatorname{Cov}_q(z_t, f(z_{t-1}))$), and shrinks it toward
-$Q_{\mathrm{prior}}$:
+Algebraically this equals
+$Q + \operatorname{mean}_{n,\,t \ge 2}[K_{q,n,t}(r_{n,t} r_{n,t}^\mathsf{T} + P_{n,t} - \bar P_{n,t}) K_{q,n,t}^\mathsf{T}]$
+(guaranteed PSD and monotonically decreasing the per-step KL
+$\operatorname{mean}\mathrm{KL}(q(z_t) \,\|\, \bar p_Q(z_t))$), and when
+$\alpha = \texttt{q\_prior\_fraction} > 0$, optionally shrinks it toward
+$Q_{\mathrm{prior}} = q_{\mathrm{scale}} I$:
 
 $$
 Q_{\mathrm{new}}
@@ -358,10 +362,11 @@ Q_{\mathrm{new}}
 \alpha = \texttt{q\_prior\_fraction}.
 $$
 
-It replaces `noise` and declares `noise` frozen from optimizer updates. The
-built-in transform requires the concrete MVN approximation; unsupported
-representations fail explicitly. Omitting the `mvn_noise` entry leaves Q
-optimizer-managed.
+The default config sets `q_scale: 0.01` and `q_prior_fraction: 0.0` (unbiased
+exact EM without a hardcoded prior floor). It replaces `noise` and declares
+`noise` frozen from optimizer updates. The built-in transform requires the
+concrete MVN approximation; unsupported representations fail explicitly.
+Omitting the `mvn_noise` entry leaves Q optimizer-managed.
 
 ### Ordering and lagged statistics
 
@@ -384,8 +389,8 @@ model_transformations:
   - name: gaussian_observation
     update_rate: 0.2
   - name: mvn_noise
-    q_scale: 1.0
-    q_prior_fraction: 0.1
+    q_scale: 0.01
+    q_prior_fraction: 0.0
     update_rate: 0.2
 ```
 
