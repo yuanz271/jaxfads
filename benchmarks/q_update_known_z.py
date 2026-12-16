@@ -75,7 +75,9 @@ def simulate_lorenz_pairs(key, *, n_trials, n_steps, dt, q_true, burn_in=200):
 
 
 def make_f(key, width=64, depth=2):
-    return make_mlp(3, 3, width, depth, key=key, final_bias=True)
+    return make_mlp(
+        3, 3, width, depth, key=key, activation=jax.nn.tanh, final_bias=True
+    )
 
 
 def joint_nll_loss(f, log_q, z_prev, z_next):

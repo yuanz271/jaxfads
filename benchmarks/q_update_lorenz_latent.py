@@ -93,7 +93,12 @@ class MLPDynamics(Dynamics):
     def __init__(self, conf, key):
         self.conf = conf
         self.net = make_mlp(
-            conf.state_dim, conf.state_dim, width=conf.width, depth=conf.depth, key=key
+            conf.state_dim,
+            conf.state_dim,
+            width=conf.width,
+            depth=conf.depth,
+            activation=jax.nn.tanh,
+            key=key,
         )
 
     def eval(self, z, u, c, *, key=None):

@@ -111,6 +111,7 @@ class MLPDynamics(Dynamics):
             conf.state_dim,
             width=conf.width,
             depth=conf.depth,
+            activation=jax.nn.tanh,
             key=key,
         )
 
@@ -529,7 +530,7 @@ def main() -> None:
         batch_size=batch_size,
         model_transformations=[
             {"name": "gaussian_observation"},
-            {"name": "mvn_noise", "q_scale": 1.0, "q_prior_fraction": 0.1},
+            {"name": "mvn_noise", "q_scale": 0.01, "q_prior_fraction": 0.0},
         ],
     )
 

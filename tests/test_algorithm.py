@@ -206,6 +206,7 @@ class _Nonlinear(Dynamics):
             conf.width,
             conf.depth,
             key=key,
+            activation=jax.nn.tanh,
             final_bias=False,
             dropout=conf.dropout,
         )
