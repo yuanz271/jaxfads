@@ -304,33 +304,153 @@ Gaussian covariance parameter. During every minibatch's existing pre-optimizer
 ELBO forward pass, it derives the statistic from the same posterior moments and
 applies it after the optimizer, without an extra inference pass.
 
-**Model-free initialization (`Gaussian.initialize`):** calling
-`model.initialize(*data)` estimates per-channel diagonal `R` directly from `y`
-via `estimate_gaussian_obs_cov` (a lag-1/2 autocovariance nugget estimator for
-`T >= 3`, falling back to the Rice first-difference estimator for `T == 2`,
-with missing-value masking), independent of the latent dynamics. `GLM.initialize`
-then passes that per-channel `R` estimate into the default `"fa"` readout
-initializer unless `obs_conf.readout_init_conf.obs_noise_var` is explicitly set.
-To keep the model-free `R` fixed throughout training, omit
-`gaussian_observation` from `model_transformations` and add
-`"observation.likelihood.unconstrained_cov"` to `freeze_paths`.
+#### Model-free initialization (`estimate_gaussian_obs_cov`, `Gaussian.initialize`)
+
+**Issue and motivation.** Estimating $R$ exclusively from model residuals creates
+a positive-feedback loop at initialization: before the encoder, readout, and
+dynamics are trained, large reconstruction residuals inflate $R$, which lowers
+observation precision $C^\mathsf{T} R^{-1} C$, weakens likelihood gradients on
+the latent dynamics, and biases Factor Analysis readout initialization
+($\operatorname{Cov}(y) - R$) when $R$ is miscalibrated. Because additive
+Gaussian measurement noise is temporally white while the latent signal is
+temporally correlated, diagonal $R$ can be identified directly from the lag
+structure of $y$, independent of the dynamics and inference model.
+
+**Model and assumptions.** Write each channel $d$ as
+$y_{n,t,d} = s_{n,t,d} + \varepsilon_{n,t,d}$, where the signal
+$s_{n,t,d} = (C f_{n,t} + b)_d$ has lag-$k$ autocovariance
+$\gamma_d(k) = \operatorname{Cov}(s_{n,t,d}, s_{n,t+k,d})$ and the measurement
+noise $\varepsilon_{n,t,d} \stackrel{\text{i.i.d.}}{\sim} \mathcal{N}(0, R_d)$
+is independent of $s$. Then the observed moments decompose as:
+
+$$
+\operatorname{Var}(y_{n,t,d}) = \gamma_d(0) + R_d,
+\qquad
+\gamma_{y,d}(k) := \operatorname{Cov}(y_{n,t,d}, y_{n,t+k,d}) = \gamma_d(k)
+\quad (k \ge 1).
+$$
+
+**Derivation.**
+
+1. *Rice first-difference estimator ($T = 2$ fallback and lower-bound scale):*
+
+   $$
+   R_d^{\text{diff}}
+   := \frac{1}{2}\,\mathbb{E}\!\left[(y_{n,t+1,d} - y_{n,t,d})^2\right]
+   = R_d + \big(\gamma_d(0) - \gamma_d(1)\big).
+   $$
+
+   The bias $\gamma_d(0) - \gamma_d(1)$ is non-negative and of order
+   $O(\Delta t)$ for diffusions ($\gamma(k) = \sigma_s^2 e^{-\lambda k\Delta t}$)
+   or $O(\Delta t^2)$ for $C^2$ flows ($\gamma(k) = \sigma_s^2(1 - \tfrac{1}{2}\omega^2 k^2\Delta t^2) + O(\Delta t^4)$).
+
+2. *Lag-1/2 autocovariance nugget estimator ($T \ge 3$):* linearly extrapolating
+   $\gamma_d(k)$ from lags $1$ and $2$ back to lag $0$ estimates the signal
+   variance as
+
+   $$
+   \hat\gamma_d(0) = \max\!\big(2\hat\gamma_{y,d}(1) - \hat\gamma_{y,d}(2),\, 0\big),
+   \qquad
+   \hat R_d^{\text{nugget}} = \operatorname{clip}\!\Big(
+     \widehat{\operatorname{Var}}(y_d) - \hat\gamma_d(0),\;
+     0.05\,R_d^{\text{diff}},\;
+     \widehat{\operatorname{Var}}(y_d)
+   \Big).
+   $$
+
+   For diffusions, $2\gamma(1) - \gamma(2) = \sigma_s^2(1 - \lambda^2\Delta t^2) + O(\Delta t^3)$,
+   canceling the $O(\Delta t)$ bias identically; for $C^2$ flows,
+   $2\gamma(1) - \gamma(2) = \sigma_s^2(1 + \omega^2\Delta t^2) + O(\Delta t^4)$,
+   leaving only an $O(\Delta t^2)$ error while the $0.05\,R_d^{\text{diff}}$
+   floor prevents underflow when $R_d \ll \sigma_s^2\omega^2\Delta t^2$.
+
+All empirical moments are accumulated over finite entries/pairs (`jnp.isfinite`),
+leaving $R_d$ unchanged on channels without valid data or when $T < 2$. Calling
+`model.initialize(*data)` runs `Gaussian.initialize` before `GLM.initialize`
+passes the resulting per-channel $\operatorname{diag}(\hat R)$ into the default
+`"fa"` readout initializer ($\operatorname{Cov}_{\text{signal}} = \operatorname{Cov}(y) - \operatorname{diag}(\hat R)$)
+unless `obs_conf.readout_init_conf.obs_noise_var` is explicitly set. To keep
+this model-free $R$ fixed throughout training, omit `gaussian_observation` from
+`model_transformations` and add `"observation.likelihood.unconstrained_cov"` to
+`freeze_paths`.
+
+**Caveats.** The estimator assumes temporally white measurement noise and
+sufficiently fine sampling ($\omega\Delta t \ll 1$). Temporally correlated
+sensor noise appears in $\hat\gamma_{y,d}(1), \hat\gamma_{y,d}(2)$ and is
+attributed to signal rather than $R$; in that case, supply `obs_noise_var`
+explicitly.
 
 ### MVN process-noise update
 
 The transition/process-noise covariance `Q` (`model.noise`) is controlled by
 an ordered serializable transform specification. Include a `mvn_noise` entry
 with `q_scale` and `q_prior_fraction`; the trainer resolves it before freeze-mask
-and optimizer-state creation. Its initializer sets the isotropic prior center:
+and optimizer-state creation. Its initializer sets:
 
 $$
 Q_{\mathrm{prior}} = Q_{\mathrm{init}} = q_{\mathrm{scale}} I.
 $$
 
-On each transform call, it computes the exact Gaussian EM/MM second moment of
-the transition noise $z_t - f(z_{t-1})$ under the moment-matched joint of
-$(f(z_{t-1}), z_t)$ using posterior moments $(m_t, P_t)$ and predictive
-marginal moments $(m_{f,t}, \bar P_t)$ (where $\bar P_t = P_{f,t} + Q$) for
-$t \ge 2$:
+#### Issue and motivation
+
+Let $u_t := \mathcal{T}(z_{t-1})$ denote the noise-free one-step transition
+output (integrator applied to dynamics) with moments $m_{f,t} = \mathbb{E}[u_t]$
+and $P_{f,t} = \operatorname{Cov}(u_t)$ under $q(z_{t-1})$, predictive marginal
+$\bar p_Q(z_t) = \mathcal{N}(m_{f,t}, \bar P_t)$ with $\bar P_t = P_{f,t} + Q$,
+posterior $q(z_t) = \mathcal{N}(m_t, P_t)$, and residual $r_t = m_t - m_{f,t}$.
+The expected squared transition disturbance is
+
+$$
+\mathbb{E}_q\!\left[(z_t - u_t)(z_t - u_t)^\mathsf{T}\right]
+= r_t r_t^\mathsf{T} + P_t + P_{f,t} - 2\operatorname{sym}\!\big(\operatorname{Cov}_q(z_t, u_t)\big).
+$$
+
+Dropping the lag-1 cross-covariance term $-2\operatorname{sym}(\operatorname{Cov}_q(z_t, u_t))$
+reduces the statistic to the upper bound $r_t r_t^\mathsf{T} + P_t + P_{f,t}$,
+which inflates $Q$ by $O((P_t + P_{f,t})/Q)$ even at the exact generative
+model. This update is non-monotone in the ELBO and drives a positive-feedback
+loop in which inflated $Q$ suppresses dynamics gradients, collapsing nonlinear
+flows toward fixed points.
+
+#### Derivation of the exact Gaussian EM/MM update
+
+Prior to applying the time-$t$ natural site $s_t$, the Gaussian moment-matched
+joint distribution of $(u_t, z_t)$ is
+
+$$
+\begin{pmatrix} u_t \\ z_t \end{pmatrix}
+\sim
+\mathcal{N}\!\left(
+  \begin{pmatrix} m_{f,t} \\ m_{f,t} \end{pmatrix},
+  \begin{pmatrix} P_{f,t} & P_{f,t} \\ P_{f,t} & \bar P_t \end{pmatrix}
+\right),
+\qquad
+\bar P_t = P_{f,t} + Q.
+$$
+
+Because the site factor $\exp(T(z_t)^\mathsf{T} s_t)$ depends only on $z_t$,
+conditioning on $s_t$ replaces the $z_t$-marginal by $q(z_t) = \mathcal{N}(m_t, P_t)$
+while leaving the conditional distribution $p(u_t \mid z_t)$ unchanged:
+
+$$
+u_t \mid z_t \sim \mathcal{N}\!\Big(
+  m_{f,t} + P_{f,t}\bar P_t^{-1}(z_t - m_{f,t}),\;
+  P_{f,t} - P_{f,t}\bar P_t^{-1} P_{f,t}
+\Big).
+$$
+
+Setting $K_{q,t} := Q\bar P_t^{-1} = I - P_{f,t}\bar P_t^{-1}$ and noting that
+$P_{f,t} - P_{f,t}\bar P_t^{-1} P_{f,t} = P_{f,t}\bar P_t^{-1} Q = Q - K_{q,t} Q$,
+the conditional distribution of the transition disturbance $w_t = z_t - u_t$
+given $z_t$ is
+
+$$
+w_t \mid z_t \sim \mathcal{N}\!\big(K_{q,t}(z_t - m_{f,t}),\; Q - K_{q,t} Q\big).
+$$
+
+Integrating over $z_t \sim \mathcal{N}(m_t, P_t)$ via the law of total second
+moment yields the exact M-step using only `(moment, predictive_moment, Q)` (no
+extra inference outputs):
 
 $$
 K_{q,t} = Q \bar P_t^{-1},
@@ -348,12 +468,61 @@ $$
 \Big].
 $$
 
-Algebraically this equals
-$Q + \operatorname{mean}_{n,\,t \ge 2}[K_{q,n,t}(r_{n,t} r_{n,t}^\mathsf{T} + P_{n,t} - \bar P_{n,t}) K_{q,n,t}^\mathsf{T}]$
-(guaranteed PSD and monotonically decreasing the per-step KL
-$\operatorname{mean}\mathrm{KL}(q(z_t) \,\|\, \bar p_Q(z_t))$), and when
-$\alpha = \texttt{q\_prior\_fraction} > 0$, optionally shrinks it toward
-$Q_{\mathrm{prior}} = q_{\mathrm{scale}} I$:
+#### Mathematical properties
+
+1. **Exact equivalence to the per-step KL gradient.** Using
+   $K_{q,t}\bar P_t K_{q,t}^\mathsf{T} = Q\bar P_t^{-1} Q = K_{q,t} Q$, each
+   summand rewrites identically as
+
+   $$
+   \tilde e_t \tilde e_t^\mathsf{T} + K_{q,t} P_t K_{q,t}^\mathsf{T} + (Q - K_{q,t} Q)
+   = Q + K_{q,t}\big(r_t r_t^\mathsf{T} + P_t - \bar P_t\big)K_{q,t}^\mathsf{T}.
+   $$
+
+   Since
+   $\mathrm{KL}_t(Q) := \mathrm{KL}(q(z_t)\,\|\,\bar p_Q(z_t)) = \frac{1}{2}[\log|\bar P_t| - \log|P_t| - D + \operatorname{tr}(\bar P_t^{-1}(r_t r_t^\mathsf{T} + P_t))]$
+   has matrix derivative
+   $\frac{\partial \mathrm{KL}_t}{\partial Q} = -\frac{1}{2}\bar P_t^{-1}(r_t r_t^\mathsf{T} + P_t - \bar P_t)\bar P_t^{-1}$,
+   the update satisfies
+
+   $$
+   \widehat Q = Q - 2\,Q\left(\frac{\partial}{\partial Q}\,\operatorname{mean}_{n,\,t \ge 2}\mathrm{KL}_t(Q)\right)Q.
+   $$
+
+   Hence $\widehat Q = Q$ if and only if $Q$ is a stationary point of the exact
+   ELBO KL term ($\partial\,\operatorname{mean}\mathrm{KL}_t/\partial Q = 0$).
+
+2. **Monotonic KL decrease (EM/MM proof).** Writing
+   $\bar p_Q(z_t) = \int p_Q(u_t, z_t)\,du_t$ with
+   $p_Q(u_t, z_t) = \mathcal{N}(u_t; m_{f,t}, P_{f,t})\,\mathcal{N}(z_t; u_t, Q)$,
+   Jensen's inequality yields, for any auxiliary conditional $r(u_t \mid z_t)$,
+
+   $$
+   \mathbb{E}_{q(z_t)}[\log \bar p_Q(z_t)]
+   \ge \mathbb{E}_{q(z_t)\,r(u_t \mid z_t)}\!\left[\log\frac{p_Q(u_t, z_t)}{r(u_t \mid z_t)}\right],
+   $$
+
+   with equality at $r(u_t \mid z_t) = p_{Q_{\mathrm{old}}}(u_t \mid z_t)$.
+   Maximizing the lower bound over $Q \succ 0$ with $r$ fixed gives the unique
+   global maximizer $\widehat Q$, guaranteeing
+
+   $$
+   \operatorname{mean}_{n,\,t \ge 2}\mathrm{KL}\big(q(z_{n,t}) \,\|\, \bar p_{\widehat Q}(z_{n,t})\big)
+   \le
+   \operatorname{mean}_{n,\,t \ge 2}\mathrm{KL}\big(q(z_{n,t}) \,\|\, \bar p_{Q_{\mathrm{old}}}(z_{n,t})\big).
+   $$
+
+3. **Guaranteed positive semidefiniteness and diagonal form.** Each term is
+   manifestly PSD: $\tilde e_t\tilde e_t^\mathsf{T} \succeq 0$,
+   $K_{q,t} P_t K_{q,t}^\mathsf{T} \succeq 0$, and
+   $Q - K_{q,t} Q = (Q^{-1} + P_{f,t}^{-1})^{-1} \succeq 0$ (the parallel sum
+   of $Q$ and $P_{f,t}$). When `approx.is_diagonal`, the update reduces to
+   $O(D)$ elementwise operations:
+   $k_{q,t,i} = q_i / \bar P_{t,ii}$ and
+   $\widehat Q_i = \operatorname{mean}_{n,t\ge 2}[\tilde e_{n,t,i}^2 + k_{q,n,t,i}^2 P_{n,t,ii} + q_i(1 - k_{q,n,t,i})]$.
+
+When $\alpha = \texttt{q\_prior\_fraction} > 0$, `MVNNoiseMstep` optionally
+shrinks $\widehat Q$ toward $Q_{\mathrm{prior}} = q_{\mathrm{scale}} I$:
 
 $$
 Q_{\mathrm{new}}
@@ -367,6 +536,20 @@ exact EM without a hardcoded prior floor). It replaces `noise` and declares
 `noise` frozen from optimizer updates. The built-in transform requires the
 concrete MVN approximation; unsupported representations fail explicitly.
 Omitting the `mvn_noise` entry leaves Q optimizer-managed.
+
+**Caveats.**
+- *Filtering vs. smoothing fixed points:* in causal filtering (`mode="filter"`),
+  the Kalman innovation identity $\mathbb{E}[r_t r_t^\mathsf{T}] = \bar P_t - P_t$
+  holds at the true linear-Gaussian model for every SNR, so $Q_{\text{true}}$ is
+  an exact unbiased fixed point. In `mode="smooth"`, the propagated posterior
+  $q(z_{t-1} \mid y_{1:T})$ already incorporates future observations via
+  $\beta_{t-1}$, tightening $r_t$ relative to a causal innovation; $\widehat Q$
+  remains exact for `vi.elbo`'s surrogate KL (and naturally resists low-SNR $Q$
+  inflation on nonlinear flows), while exhibiting a downward bias on genuinely
+  stochastic systems at low SNR.
+- *Step size under $Q \ll P_{f,t}$:* because the correction scales with
+  $K_{q,t} = Q(P_{f,t} + Q)^{-1}$, updates move conservatively when
+  $Q \ll P_{f,t}$ (standard EM contraction under high missing information).
 
 ### Ordering and lagged statistics
 
