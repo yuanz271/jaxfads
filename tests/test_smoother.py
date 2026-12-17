@@ -1,3 +1,4 @@
+import chex
 import equinox as eqx
 import pytest
 from conftest import make_model_conf, make_sample_data
@@ -110,21 +111,39 @@ def test_invalid_mode_error_lists_filter_smooth_causal():
 
 
 def test_filter_mode_skips_beta_encoder():
-    """mode='filter' should not evaluate beta encoder."""
+    """mode='filter' does not instantiate or evaluate a beta encoder."""
     conf = make_model_conf(mode="filter", observation_dim=3, state_dim=2, mc_size=2)
     model = XFADS(conf, jr.key(0))
+    assert model.beta_encoder is None
 
-    def _boom(_x, *, key=None):
-        del key
-        raise AssertionError("beta encoder should not run in filter mode")
-
-    model = eqx.tree_at(lambda m: m.beta_encoder, model, _boom)
     data = make_sample_data(n_trials=1, n_steps=4, observation_dim=3, seed=1)
     model = model.initialize(*data)
     _, post_mom, prior_mom = model(*data, key=jr.key(2))
 
     assert jnp.isfinite(post_mom).all()
     assert jnp.isfinite(prior_mom).all()
+
+
+def test_causal_mode_beta_is_strictly_future_with_zero_terminal():
+    """In mode='causal', beta[:, -1] == 0 so terminal posterior equals alpha-only filtering."""
+    conf_c = make_model_conf(mode="causal", observation_dim=3, state_dim=2, mc_size=2)
+    model_c = XFADS(conf_c, jr.key(0))
+    data = make_sample_data(n_trials=2, n_steps=5, observation_dim=3, seed=1)
+    model_c = model_c.initialize(*data)
+
+    nat_c, mom_c, pred_c = model_c(*data, key=jr.key(2))
+
+    # Build an equivalent filter-mode model sharing the exact alpha_encoder/dynamics/noise/prior
+    conf_f = make_model_conf(mode="filter", observation_dim=3, state_dim=2, mc_size=2)
+    model_f = XFADS(conf_f, jr.key(0)).initialize(*data)
+    nat_f, mom_f, _ = model_f(*data, key=jr.key(2))
+
+    # Terminal step has no future observations => beta[:, -1] == 0 => causal == filter at t = T-1
+    chex.assert_trees_all_close(nat_c[:, -1], nat_f[:, -1], atol=1e-5)
+    chex.assert_trees_all_close(mom_c[:, -1], mom_f[:, -1], atol=1e-5)
+    # Earlier steps incorporate strictly future beta => differ from filter
+    assert float(jnp.max(jnp.abs(nat_c[:, :-1] - nat_f[:, :-1]))) > 1e-3
+    assert jnp.isfinite(pred_c).all()
 
 
 def test_xfads_nofilt_mode():

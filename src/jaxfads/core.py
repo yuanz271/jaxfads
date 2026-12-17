@@ -323,6 +323,32 @@ def smooth(
     return _site_filter(model, key, _t, alpha + beta, u, c)
 
 
+def _parallel_predictive_moments(
+    model,
+    key: Array,
+    moment: Array,
+    u: Array,
+    c: Array,
+) -> Array:
+    """Compute one-step predictive moments in parallel from posterior moments."""
+    approx = model.approx
+    noise = approx.canon_to_moment(approx.free_to_canon(model.noise))
+    f = model.transition
+    mc_size = model.conf.mc_size
+
+    keys = jrnd.split(key, moment.shape[0] - 1)
+
+    def _step(key_i, moment_tm1_i, u_i, c_i):
+        zs, weights = propagate_transition_points(
+            key_i, moment_tm1_i, u_i, c_i, f, approx, mc_size
+        )
+        return _average_predictive_moment(zs, weights, noise, approx)
+
+    moment_p_rest = jax.vmap(_step)(keys, moment[:-1], u[:-1], c[:-1])
+    moment_p_1 = approx.natural_to_moment(model.prior_natural())[None]
+    return jnp.vstack((moment_p_1, moment_p_rest))
+
+
 def causal(
     model,
     key: Array,
@@ -335,22 +361,21 @@ def causal(
     """
     Causal Eq. 29 inference path using the repository beta indexing convention.
 
-    This mode first computes filtering natural parameters from alpha-only
-    updates, then reconstructs the smoothing-side natural parameters by adding
-    beta at the same code index:
+    This mode computes causal filtering natural parameters ``check_lambda_t``
+    from alpha-only updates, reconstructs smoothing natural parameters by
+    adding strictly-future beta updates at the same code index:
 
-    ``lambda_t = check_lambda_t + beta_t``.
+    ``lambda_t = check_lambda_t + beta_t`` (paper ``beta_{t+1}``),
 
-    Under the paper indexing, this corresponds to
-    ``lambda_t = check_lambda_t + beta_{t+1}``.
-
-    This mode returns the filtering posterior, reconstructed posterior, and
-    predictive moments. Trainer policies derive any update statistics from
-    those three outputs.
+    and propagates predictive moments ``moment_p`` in parallel from the
+    reconstructed smoothing posterior ``moment[:-1]`` so the ELBO KL term
+    pairs ``moment[t]`` with the predictive distribution of ``moment[t-1]``.
     """
-    check_nature, _, moment_p = filter(model, key, _t, alpha, u, c)
+    key_filt, key_pred = jrnd.split(key)
+    check_nature, _, _ = filter(model, key_filt, _t, alpha, u, c)
     nature = check_nature + beta
     moment = jax.vmap(model.approx.natural_to_moment)(nature)
+    moment_p = _parallel_predictive_moments(model, key_pred, moment, u, c)
     return nature, moment, moment_p
 
 
@@ -370,27 +395,9 @@ def nofilt(
     Returns the same three inference arrays as the filtering paths. M-step
     policies derive any statistics they need from these outputs.
     """
-    approx = model.approx
-    noise = approx.canon_to_moment(approx.free_to_canon(model.noise))
-    f = model.transition
-    mc_size = model.conf.mc_size
-
     nature = alpha
-    moment = jax.vmap(approx.natural_to_moment)(nature)
-
-    keys = jrnd.split(key, nature.shape[0] - 1)
-
-    def _step(key_i, moment_tm1_i, u_i, c_i):
-        zs, weights = propagate_transition_points(
-            key_i, moment_tm1_i, u_i, c_i, f, approx, mc_size
-        )
-        moment_p_t = _average_predictive_moment(zs, weights, noise, approx)
-        return moment_p_t
-
-    moment_p_rest = jax.vmap(_step)(keys, moment[:-1], u[:-1], c[:-1])
-    moment_p_1 = approx.natural_to_moment(model.prior_natural())[None]
-    moment_p = jnp.vstack((moment_p_1, moment_p_rest))
-
+    moment = jax.vmap(model.approx.natural_to_moment)(nature)
+    moment_p = _parallel_predictive_moments(model, key, moment, u, c)
     return nature, moment, moment_p
 
 

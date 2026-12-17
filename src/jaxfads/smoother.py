@@ -258,7 +258,7 @@ class XFADS(ConfModule):
         encoder_cls = Encoder.get_subclass(encoder_name)
         self.alpha_encoder = encoder_cls(enc_conf, ky)
 
-        if is_nofilt_mode:
+        if str(self.conf.mode) in (str(Mode.NOFILT), str(Mode.FILTER)):
             self.beta_encoder = None
         else:
             key, ky = jrnd.split(key)
@@ -486,10 +486,13 @@ class XFADS(ConfModule):
 
         def batch_encode_beta(a: Array, key) -> Array:
             if batch_beta_encode is None:
-                raise ValueError("beta_encoder is required for non-NOFILT modes")
+                raise ValueError("beta_encoder is required for smooth and causal modes")
             key, beta_key = jrnd.split(key)
             b_free = batch_beta_encode(a, key=beta_key)
             b = batch_free_to_natural(b_free)
+            # Strictly future summary: b[:, t] summarizes a[:, t+1:T] with b[:, T-1] = 0
+            # (paper Eq. 18 / Eq. 29 convention beta_{t+1}, beta_{T+1} = 0).
+            b = jnp.concatenate((b[:, 1:], jnp.zeros_like(b[:, :1])), axis=1)
 
             key, mask_key = jrnd.split(key)
             # DataMasker only uses shape[:2], so use alpha as mask reference.

@@ -196,16 +196,16 @@ The pseudo-observation parameters decompose into two additive components:
 ```
 
 Code indexing convention:
-- The implementation uses a beta tensor `b_t` at step `t` that corresponds to
-  paper `β_{t+1}`. In `BetaEncoder.__call__`, the reverse GRU steps over `a`
-  inclusive of `a[t]` (`hs[t] = GRU(a[t], hs[t+1])`), so `b[t]` summarizes
-  `a[t:T]` (with `b[T-1]` nonzero). This remains a valid variational site
-  parameterization for smoothing and causal reconstruction.
+- The implementation shifts the backward natural-parameter tensor by one step
+  (`b[:, t]` summarizes strictly future `a[:, t+1:T]`, with exact zero natural
+  update `b[:, T-1] = 0`), directly matching paper `β_{t+1}` and `β_{T+1} = 0`
+  in both `smooth` and `causal` modes.
 
 - **Alpha (local encoder)**: `α_t = NN(y_t)` — feedforward, captures
   instantaneous information from current observation
-- **Beta (backward encoder)**: `b_t = GRU(α_t, h_{t+1})` — GRU running
-  backward in time over alpha outputs, captures future (and current) context
+- **Beta (backward encoder)**: GRU running backward in time over alpha outputs;
+  after converting to natural parameters, `XFADS` shifts it by one step so
+  `b_t` summarizes strictly future context `a_{t+1:T}` with `b_{T-1} = 0`
 
 **Low-rank structure** (Eq 19, optional in this codebase): With
 `MVN(dim, rank=r)` where `r < dim`, encoders emit compact low-rank updates:
@@ -254,10 +254,13 @@ With the code indexing convention (`b_t ↔ β_{t+1}`), this is tracked as:
 
 In this codebase, inference-mode semantics are:
 
-- `mode="filter"`: alpha-only filtering (`λ̆_t`)
+- `mode="filter"`: alpha-only filtering (`λ̆_t`); no `beta_encoder` is constructed
 - `mode="smooth"`: additive-site filtering (`alpha + beta`)
-- `mode="causal"`: alpha-only filtering plus reconstructed smoothing natural
-  parameters via `λ_t = λ̆_t + b_t` (code indexing)
+- `mode="causal"`: alpha-only filtering for `λ̆_t`, reconstructed smoothing
+  natural parameters `λ_t = λ̆_t + b_t` (with strictly future `b_t`, `b_{T-1} = 0`),
+  and predictive moments `moment_p` propagated in parallel from the reconstructed
+  smoothing posterior `moment[:-1]` so the ELBO KL pairs `π_t` with
+  `E_{π_{t-1}}[p(z_t | z_{t-1})]`
 
 ### Practical Mode API
 

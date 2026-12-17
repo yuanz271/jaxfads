@@ -141,6 +141,34 @@ def test_causal_zero_beta_reduces_to_alpha_filter(diag):
     chex.assert_trees_all_close(moment_p, check_moment_p, atol=1e-6)
 
 
+def test_causal_predictive_moments_pair_with_reconstructed_posterior(diag):
+    """core.causal must propagate moment_p[t] from reconstructed moment[t-1], not filter check_moment[t-1]."""
+    state_dim, T = 2, 5
+    model = _DummyModel(diag, state_dim)
+    key = jr.key(30)
+    param_dim = diag.param_size()
+
+    alpha = jnp.zeros((T, param_dim)).at[:, :state_dim].set(0.2)
+    beta = jnp.zeros((T, param_dim)).at[:-1, :state_dim].set(1.5)
+    u = jnp.zeros((T, 0))
+    c = jnp.zeros((T, 0))
+
+    _, _, filter_moment_p = core.filter(model, key, jnp.arange(T), alpha, u, c)
+    _, moment, moment_p = core.causal(model, key, jnp.arange(T), alpha, beta, u, c)
+
+    # With Identity dynamics + Q=I, predictive mean equals previous posterior mean
+    # and predictive cov equals previous posterior cov + Q.
+    mean_post, cov_post = jax.vmap(diag.unpack)(moment)
+    mean_pred, cov_pred = jax.vmap(diag.unpack)(moment_p)
+    mean_filt_pred, _ = jax.vmap(diag.unpack)(filter_moment_p)
+
+    chex.assert_trees_all_close(mean_pred[1:], mean_post[:-1], atol=1e-5)
+    chex.assert_trees_all_close(
+        cov_pred[1:], cov_post[:-1] + jnp.eye(state_dim), atol=1e-5
+    )
+    assert float(jnp.max(jnp.abs(mean_pred[1:] - mean_filt_pred[1:]))) > 0.5
+
+
 def test_nofilt_shapes_and_finite():
     """core.nofilt passes alpha straight through with valid shapes and finiteness."""
     from jaxfads.distributions import MVN
