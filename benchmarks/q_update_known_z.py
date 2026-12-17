@@ -74,10 +74,19 @@ def simulate_lorenz_pairs(key, *, n_trials, n_steps, dt, q_true, burn_in=200):
 # ---------------------------------------------------------------------------
 
 
-def make_f(key, width=64, depth=2):
-    return make_mlp(
+class _ResidualTanhMap(eqx.Module):
+    net: eqx.Module
+    scale: float = eqx.field(static=True)
+
+    def __call__(self, z):
+        return z + self.net(z / self.scale)
+
+
+def make_f(key, width=64, depth=2, scale=20.0):
+    net = make_mlp(
         3, 3, width, depth, key=key, activation=jax.nn.tanh, final_bias=True
     )
+    return _ResidualTanhMap(net=net, scale=scale)
 
 
 def joint_nll_loss(f, log_q, z_prev, z_next):

@@ -561,7 +561,7 @@ def main() -> None:
             input_dim=0,
             context_dim=0,
             width=32,
-            depth=1,
+            depth=2,
             dt=dt,
         ),
     })
