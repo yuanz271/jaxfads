@@ -261,6 +261,7 @@ def main():
             "learning_rate": 1e-3,
             "max_epoch": args.max_epoch,
             "batch_size": args.batch_size,
+            "model_transformations": [{"name": "gaussian_observation"}],
         })
         if freeze_q:
             trainer_conf.freeze_paths = ["noise"]
@@ -372,8 +373,8 @@ def main():
         print(f"posterior-mean RMSE (aligned) vs true latent: {post_rmse:.5f}")
         return dict(name=name, q_final=q_trace[-1], flow_rmse=rmse, post_rmse=post_rmse)
 
-    def run_train_integrated(name, *, q_scale):
-        """Fully automatic epoch-level MAP-Q path through train()."""
+    def run_train_integrated(name, *, q_scale, q_prior_fraction=0.0):
+        """Fully automatic closed-form Q path through train()."""
         model = XFADS(conf, key_model).initialize(*train_data)
         approx = model.approx
 
@@ -384,7 +385,11 @@ def main():
             "batch_size": args.batch_size,
             "model_transformations": [
                 {"name": "gaussian_observation"},
-                {"name": "mvn_noise", "q_scale": q_scale, "q_prior_fraction": 0.1},
+                {
+                    "name": "mvn_noise",
+                    "q_scale": q_scale,
+                    "q_prior_fraction": q_prior_fraction,
+                },
             ],
         })
         model = train(
@@ -438,8 +443,9 @@ def main():
         prior_dof_frac=0.1,
     )
     result_d = run_train_integrated(
-        "D: automatic accumulated epoch-local train() MAP-Q",
-        q_scale=1.0,
+        "D: default train() exact-EM Q",
+        q_scale=0.01,
+        q_prior_fraction=0.0,
     )
 
     print("\n=== Summary ===")

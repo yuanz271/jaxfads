@@ -218,9 +218,9 @@ def test_registry_lookup():
 
 @pytest.mark.parametrize("dim,rank", _RANK_CASES)
 def test_transition_points_sigma_points_shape_and_weights(dim, rank):
-    """MVN(use_sigma_points=True).transition_points returns 2*dim+1 points
-    and weights summing to 1, for both diag (rank=0) and full (rank=dim)
-    layouts."""
+    """MVN(use_sigma_points=True).transition_points returns 2*2^ceil(log2(dim))
+    symmetric Hadamard points with uniform positive weights matching mean and
+    covariance exactly, for both diag (rank=0) and full (rank=dim) layouts."""
     mvn = MVN(dim=dim, rank=rank, use_sigma_points=True)
     mean = jrnd.normal(jrnd.key(0), (dim,))
     cov = _random_cov(jrnd.key(1), dim, rank)
@@ -228,10 +228,17 @@ def test_transition_points_sigma_points_shape_and_weights(dim, rank):
 
     points, weights = mvn.transition_points(jrnd.key(2), moment, mc_size=4)
 
-    chex.assert_shape(points, (2 * dim + 1, dim))
-    chex.assert_shape(weights, (2 * dim + 1,))
-    chex.assert_trees_all_close(jnp.sum(weights), 1.0, atol=1e-5)
-    chex.assert_trees_all_close(points[0], mean, atol=1e-5)
+    expected_n = 2 * (1 << (dim - 1).bit_length())
+    chex.assert_shape(points, (expected_n, dim))
+    chex.assert_shape(weights, (expected_n,))
+    chex.assert_trees_all_close(
+        weights, jnp.full((expected_n,), 1.0 / expected_n), atol=1e-6
+    )
+    emp_mean = jnp.sum(weights[:, None] * points, axis=0)
+    centered = points - emp_mean[None, :]
+    emp_cov = jnp.einsum("k,ki,kj->ij", weights, centered, centered)
+    chex.assert_trees_all_close(emp_mean, mean, atol=1e-5)
+    chex.assert_trees_all_close(emp_cov, cov, atol=1e-4)
 
 
 @pytest.mark.parametrize("dim,rank", _RANK_CASES)

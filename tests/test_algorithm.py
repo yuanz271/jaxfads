@@ -439,9 +439,8 @@ def _coord_threshold_dynamics(
 
 
 def test_expected_predictive_moment_unscented_partial_invalid():
-    """When exactly one of the 2*dim+1 deterministic sigma points produces
-    NaN, the weighted-masking reduction should still degrade correctly
-    (finite output) at this coarser, deterministic point count."""
+    """When some deterministic sigma points produce NaN, weighted-masking
+    renormalization still returns a finite predictive moment."""
     from jaxfads.distributions import MVN
 
     state_dim = 2
@@ -452,14 +451,46 @@ def test_expected_predictive_moment_unscented_partial_invalid():
     mp = approx.pack(jnp.zeros(state_dim), jnp.eye(state_dim))
     u, c = jnp.zeros(0), jnp.zeros(0)
 
-    # ut_alpha=1.0, ut_kappa=0.0 defaults -> c=dim=2, so the sigma points at
-    # mean=0, cov=I are (0,0), (+-sqrt(2),0), (0,+-sqrt(2)) -- exactly one
-    # of them (+sqrt(2), 0) has coord-0 > 1.0.
-    f = fpartial(_coord_threshold_dynamics, coord=0, threshold=1.0)
+    # Symmetric Hadamard points at mean=0, cov=I have coord-0 in {-1, +1};
+    # threshold=0.5 masks the +1 half while leaving the -1 half valid.
+    f = fpartial(_coord_threshold_dynamics, coord=0, threshold=0.5)
 
     result = expected_predictive_moment(key, mp, u, c, f, noise, approx, mc_size=4)
     chex.assert_shape(result, (approx.param_size(),))
     assert jnp.all(jnp.isfinite(result))
+
+
+def test_hadamard_sigma_points_dimension_invariant_on_decoupled_cubic():
+    """Padding a 1-D cubic nonlinearity with decoupled linear modes must not
+    cause O(D) straddling error in the predicted 1st/2nd moments."""
+    from jaxfads.distributions import MVN
+
+    u, c = jnp.zeros(0), jnp.zeros(0)
+
+    def _run_dim(dim: int):
+        approx = MVN(dim=dim, rank=dim, use_sigma_points=True)
+        mean = jnp.zeros(dim).at[0].set(0.5)
+        cov = jnp.eye(dim)
+        mp = approx.pack(mean, cov)
+        noise = approx.canon_to_moment(
+            approx.free_to_canon(approx.free_from_kw(scale=0.1))
+        )
+
+        def f(z, _u, _c, *, key=None):
+            del _u, _c, key
+            return z.at[0].set(z[0] - 0.1 * z[0] ** 3)
+
+        pred = expected_predictive_moment(jr.key(0), mp, u, c, f, noise, approx, 4)
+        pm, pc = approx.unpack(pred)
+        return pm[0], pc[0, 0]
+
+    m2, v2 = _run_dim(2)
+    m16, v16 = _run_dim(16)
+    m32, v32 = _run_dim(32)
+    chex.assert_trees_all_close(m16, m2, atol=1e-5)
+    chex.assert_trees_all_close(m32, m2, atol=1e-5)
+    chex.assert_trees_all_close(v16, v2, atol=1e-5)
+    chex.assert_trees_all_close(v32, v2, atol=1e-5)
 
 
 # -----------------------------------------------------------------------------

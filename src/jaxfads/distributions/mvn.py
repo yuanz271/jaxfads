@@ -28,8 +28,10 @@ Notes
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Literal, NamedTuple
 
+import numpy as np
 from jax import Array
 from jax import numpy as jnp
 from tensorflow_probability.substrates.jax import distributions as tfd
@@ -174,8 +176,6 @@ class MVN(Approx):
         rank: int,
         *,
         use_sigma_points: bool = True,
-        ut_alpha: float = 1.0,
-        ut_kappa: float = 0.0,
     ):
         dim = int(dim)
         rank = int(rank)
@@ -190,16 +190,12 @@ class MVN(Approx):
         self._layout = _Layout(dim=dim, structure=structure)
         self._rank = rank
         self._use_sigma_points = use_sigma_points
-        self._ut_alpha = ut_alpha
-        self._ut_kappa = ut_kappa
 
     def _identity_key(self) -> tuple:
         return (
             self._layout,
             self._rank,
             self._use_sigma_points,
-            self._ut_alpha,
-            self._ut_kappa,
         )
 
     def __eq__(self, other: object) -> bool:
@@ -389,9 +385,7 @@ class MVN(Approx):
         instead of duplicating it.
         """
         if self._use_sigma_points:
-            return _unscented_transition_points(
-                self, key, moment, mc_size, alpha=self._ut_alpha, kappa=self._ut_kappa
-            )
+            return _hadamard_transition_points(self, key, moment, mc_size)
         return super().transition_points(key, moment, mc_size)
 
     # ---------------------------------------------------------------------
@@ -526,55 +520,56 @@ class MVN(Approx):
 
 
 # ---------------------------------------------------------------------------
-# unscented-transform transition points
+# symmetric Hadamard sigma points
 # ---------------------------------------------------------------------------
 
 
-def _unscented_transition_points(
+@lru_cache(maxsize=32)
+def _hadamard_offsets(dim: int) -> np.ndarray:
+    """Symmetric Hadamard offsets ``U`` in ``{-1, +1}^{2M x dim}`` with ``M = 2^ceil(log2(dim))``.
+
+    With uniform weights ``1 / (2M)``, the offsets satisfy:
+    - exact zero mean and exact identity covariance ``(1/(2M)) U^T U = I``,
+    - exact zero odd central moments (by ``+/-`` symmetry),
+    - exact off-diagonal 4th moments ``E[u_k^2 u_l^2] = 1``, and
+    - constant per-coordinate spread ``|u_{j,k}| = 1`` (avoiding the
+      ``sqrt(dim)`` straddling of axis-aligned UT sigma points in high ``dim``).
+    """
+    m = 1
+    while m < dim:
+        m *= 2
+    h = np.array([[1.0]], dtype=np.float64)
+    while h.shape[0] < m:
+        h = np.block([[h, h], [h, -h]])
+    h_d = h[:, :dim]
+    return np.concatenate((h_d, -h_d), axis=0)
+
+
+def _hadamard_transition_points(
     approx: MVN,
     key: Array,
     moment: Array,
     mc_size: int,
-    *,
-    alpha: float,
-    kappa: float,
 ) -> tuple[Array, Array]:
-    """Deterministic ``2*dim + 1`` unscented-transform sigma points and
-    weights for ``approx``'s distribution.
+    """Deterministic symmetric Hadamard sigma points with uniform positive weights.
 
-    Standalone, composable, independently testable -- ``MVN.
-    transition_points`` merely delegates to it when ``use_sigma_points=True``.
-    Ignores ``key`` and ``mc_size`` (point count is always ``2*dim + 1``, not
-    ``mc_size``-controlled). See
-    ``docs/algorithm.md#transition-point-propagation`` for the derivation and
-    the reasoning behind using a single weight set (no
-    separate covariance/``beta`` weights) and the ``alpha=1.0, kappa=0.0``
-    default (chosen for float32 numerical stability, not the smaller
-    ``alpha`` common in the UKF literature).
+    Ignores ``key`` and ``mc_size``; point count is ``2 * 2**ceil(log2(dim))``
+    (in ``[2*dim, 4*dim - 2]``, strictly ``2*dim`` when ``dim`` is a power of 2).
+    All weights are strictly positive (``1 / n_points``), guaranteeing PSD
+    predictive covariances and avoiding float32 weight cancellation.
     """
     del key, mc_size
     mean, cov = approx.unpack(moment)
     dim = mean.shape[-1]
-
-    lam = alpha**2 * (dim + kappa) - dim
-    c = dim + lam
+    offsets = jnp.asarray(_hadamard_offsets(dim), dtype=mean.dtype)
+    n_points = offsets.shape[0]
 
     if approx._layout.is_diag:
-        sqrt_c_col = jnp.sqrt(c * jnp.diag(cov))  # (dim,)
-        spread = jnp.diag(
-            sqrt_c_col
-        )  # (dim, dim), columns = sqrt(c) * e_i * sqrt(var_i)
+        std = jnp.sqrt(jnp.maximum(jnp.diag(cov), 0.0))
+        points = mean[None, :] + offsets * std[None, :]
     else:
         chol = jnp.linalg.cholesky(cov + _EPS * jnp.eye(dim, dtype=cov.dtype))
-        spread = jnp.sqrt(c) * chol  # (dim, dim), columns are the spread directions
+        points = mean[None, :] + offsets @ chol.T
 
-    points = jnp.concatenate(
-        (mean[None, :], mean[None, :] + spread.T, mean[None, :] - spread.T),
-        axis=0,
-    )  # (2*dim + 1, dim)
-
-    w0 = jnp.asarray(lam / c, dtype=mean.dtype)
-    wi = jnp.full((2 * dim,), 1.0 / (2.0 * c), dtype=mean.dtype)
-    weights = jnp.concatenate((w0[None], wi), axis=0)
-
+    weights = jnp.full((n_points,), 1.0 / n_points, dtype=mean.dtype)
     return points, weights

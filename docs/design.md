@@ -165,7 +165,7 @@ Quick reference (public API):
 | Method | Signature | Role |
 |--------|-----------|------|
 | `sample_by_moment` | `(key, μ, n) → z` | Draw `n` samples from the distribution |
-| `transition_points` | `(key, μ, mc_size) → (points, weights)` | Prediction-step propagation policy (default: MC; `MVN` defaults to unscented-transform sigma points) |
+| `transition_points` | `(key, μ, mc_size) → (points, weights)` | Prediction-step propagation policy (default: MC; `MVN` defaults to symmetric Hadamard sigma points) |
 | `kl` | `(μ₁, μ₂) → scalar` | KL divergence `KL(p₁ ‖ p₂)` |
 | `predictive_moment` | `(z, noise) → μ_flat` | Conditional moment parameters `E[T(z_t) | z_{t-1}]` |
 
@@ -215,7 +215,7 @@ alpha = _free_to_natural(encoder(y))
 
 ## MVN Subclass
 
-`MVN(dim, rank, *, use_sigma_points=True, ut_alpha=1.0, ut_kappa=0.0)`
+`MVN(dim, rank, *, use_sigma_points=True)`
 implements a multivariate normal exponential family where `rank` controls the
 encoder precision structure and the internal EF layout:
 

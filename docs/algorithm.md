@@ -113,47 +113,82 @@ When `mc_size <= state_dim`, the between-point covariance has rank at most
 `mc_size - 1`; the resulting approximation can be poorly conditioned for a
 full-dimensional predictive spread.
 
-#### MVN unscented sigma points
+#### MVN symmetric Hadamard sigma points
 
-`MVN` uses deterministic unscented-transform sigma points by default. For a
-Gaussian posterior with mean $m$, covariance $P$, and dimension $D$:
+`MVN` uses deterministic symmetric Hadamard sigma points by default
+(`use_sigma_points=True`; set `use_sigma_points=False` to use Monte Carlo).
+
+**Issue and motivation (high-$D$ UT straddling vs. negative weights).**
+Consider any symmetric axis-aligned $2D+1$ unscented-transform (UT) rule
+$X_0 = m$, $X_{\pm i} = m \pm r L_{:,i}$ ($L L^\mathsf{T} = P$) with a single
+weight set $(w_0, w_i)$ used for moment-space averaging. Matching the
+covariance $P$ and normalization $\sum_j w_j = 1$ forces:
 
 $$
-\lambda = \alpha^2(D+\kappa)-D,
+2 w_i r^2 = 1 \implies w_i = \frac{1}{2 r^2},
 \qquad
-c=D+\lambda.
+w_0 = 1 - 2 D w_i = 1 - \frac{D}{r^2}.
 $$
 
-With $L L^\mathsf{T}=P$, the points are:
+This imposes a strict dilemma in high dimension $D$:
+
+- *Non-negative weights ($w_0 \ge 0$)* hold if and only if $r \ge \sqrt{D}$
+  (attained at $r = \sqrt{D}$, $w_0 = 0$, $w_i = \frac{1}{2D}$, the cubature
+  rule). Then every coordinate's 4th central moment is
+  $\sum_j w_j (u_{j,k})^4 = r^2 \ge D$ instead of the Gaussian value $3$,
+  causing $O(D)$ straddling error on nonlinear flows even when the extra
+  dimensions are completely decoupled.
+- *Smaller spread ($r < \sqrt{D}$, e.g. scaled UT $\alpha < 1$)* forces
+  $w_0 < 0$. Moment-space averaging $\bar\mu = \sum_j w_j \mu(X_j)$ is then no
+  longer a convex combination and can yield indefinite predictive covariances;
+  for example, on $f(z) = \sum_{i=1}^D z_i^2$ at $z \sim \mathcal{N}(0, I_D)$,
+  $\bar m = D$ and $\sum_j w_j f(X_j)^2 = D r^2$, giving predictive variance
+  $P_f = D(r^2 - D) < 0$ whenever $r < \sqrt{D}$.
+
+**Construction.** Let $M = 2^{\lceil \log_2 D \rceil}$ and let
+$H_M \in \{-1, +1\}^{M \times M}$ be the Sylvester Hadamard matrix
+($H_M^\mathsf{T} H_M = M I_M$). Taking the first $D$ columns $H = H_M[:, :D]$
+and forming the symmetric offset matrix
+$U = \begin{bmatrix} H \\ -H \end{bmatrix} \in \{-1, +1\}^{2M \times D}$
+gives $2M \in [2D,\, 4D - 2]$ points ($2D$ whenever $D$ is a power of 2):
 
 $$
-X_0=m,
+X_j = m + L U_{j,:}^\mathsf{T},
 \qquad
-X_i=m+\sqrt{c}\,L_{:,i},
-\qquad
-X_{D+i}=m-\sqrt{c}\,L_{:,i},
+w_j = \frac{1}{2M}
+\quad (j = 1, \ldots, 2M),
 $$
 
-for $i=1,\ldots,D$, with weights:
+where $L L^\mathsf{T} = P$ (Cholesky factor for full MVN; elementwise standard
+deviation for `rank=0` diagonal MVN).
 
-$$
-w_0=\frac{\lambda}{c},
-\qquad
-w_i=\frac{1}{2c}
-\quad (i=1,\ldots,2D).
-$$
+**Properties.** With uniform strictly positive weights $w_j = 1/(2M)$:
 
-The default parameters are `ut_alpha=1.0` and `ut_kappa=0.0`, giving
-`2D+1` points, `w_0=0`, and noncentral weights `1/(2D)`. `mc_size` is
-ignored when sigma points are enabled; set `use_sigma_points=False` to use
-Monte Carlo. Full MVN layouts use a Cholesky covariance factor, while the
-`rank=0` layout uses its diagonal covariance factor.
+- **Exact 1st and 2nd moments:** $\sum_j w_j X_j = m$ and
+  $\sum_j w_j (X_j - m)(X_j - m)^\mathsf{T} = \frac{1}{M} L H^\mathsf{T} H L^\mathsf{T} = P$
+  (exact for all affine maps and for the mean of all quadratic maps).
+- **Exact odd central moments:** all odd central moments vanish by $\pm H$
+  symmetry.
+- **Dimension-invariant spread and off-diagonal 4th moments:** every coordinate
+  satisfies $|u_{j,k}| = 1$ (eliminating $\sqrt{D}$ axial straddling while
+  preserving the Gaussian sphere radius $\|u_j\|_2 = \sqrt{D}$), and all
+  off-diagonal 4th moments match the Gaussian value
+  ($\sum_j w_j u_{j,k}^2 u_{j,\ell}^2 = 1$ for $k \neq \ell$, vs. $0$ for UT).
+- **Guaranteed PSD and conditioning:** every moment-space average is a convex
+  combination with uniform weights, guaranteeing PSD predictive covariances and
+  zero float32 weight cancellation.
 
-Non-finite per-point predictive moments are excluded and the remaining valid
-weights are renormalized. If no positive valid weight remains, the predictive
-moment is non-finite. Very small scaled-UT `alpha` values can cause severe
-weight cancellation in float32; users overriding `ut_alpha` or `ut_kappa` are
-responsible for the resulting conditioning.
+**Caveats.** Marginal 4th moments satisfy $\sum_j w_j u_{j,k}^4 = 1$ (bounded
+$O(1)$ sub-kurtosis vs. Gaussian $3$ and UT's $O(D)$ over-kurtosis). As with
+any $O(D)$-point Hadamard design, 4-way Walsh-dependent coordinate products
+satisfy $\sum_j w_j u_{j,a} u_{j,b} u_{j,c} u_{j,d} = 1 \neq 0$ (matching all
+4th moments with positive weights requires $\Omega(D^2)$ points), the point set
+inherits the coordinate ordering of the Cholesky factor $L$, and the point
+count jumps up to $4D - 2$ when $D$ is just above a power of 2.
+
+`mc_size` is ignored when `use_sigma_points=True`. Non-finite per-point
+predictive moments are excluded and the remaining positive weights are
+renormalized; if no valid point remains, the predictive moment is non-finite.
 
 ### Step 2 — Variational Update (Eq 13)
 
