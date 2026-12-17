@@ -15,8 +15,6 @@ from jax import Array
 from jax import numpy as jnp
 from jax import random as jrnd
 
-from omegaconf import OmegaConf
-
 from .base import Approx, Observation
 from .constraints import _EPS, _MIN_VARIANCE, constrain_positive, unconstrain_positive
 from .distributions.mvn import MVN
@@ -42,7 +40,7 @@ def quadratic_diag(C: Array, cov_z: Array) -> Array:
 # Readout initializer registry
 # ---------------------------------------------------------------------------
 
-_READOUT_INIT: dict[str, Callable[[Array, Any], tuple[Array | None, Array]]] = {}
+_READOUT_INIT: dict[str, Callable[[Array, Any, Any], tuple[Array | None, Array]]] = {}
 
 
 def register_readout_init(name: str) -> Callable:
@@ -50,9 +48,10 @@ def register_readout_init(name: str) -> Callable:
     Register a readout initializer by name.
 
     The decorated function must have signature
-    ``(y: Array, conf) -> (C | None, bias)`` where *C* is the weight
-    matrix (or ``None`` to leave weights unchanged) and *bias* is the
-    readout bias in observation space.  ``GLM.initialize`` maps both *weight*
+    ``(y: Array, conf, likelihood=None) -> (C | None, bias)`` where *C* is
+    the weight matrix (or ``None`` to leave weights unchanged), *bias* is
+    the readout bias in observation space, and *likelihood* is the
+    initialized likelihood instance. ``GLM.initialize`` maps both *weight*
     and *bias* through the likelihood's link (via ``likelihood.link_weight``
     and ``likelihood.link``) before setting them on the readout.
 
@@ -70,7 +69,7 @@ def register_readout_init(name: str) -> Callable:
     Examples
     --------
     >>> @register_readout_init("pca")
-    ... def _pca_init(y, conf):
+    ... def _pca_init(y, conf, likelihood=None):
     ...     ...
     ...     return C_pca, mean_y
     """
@@ -124,27 +123,25 @@ def estimate_gaussian_obs_cov(y: Array) -> Array:
     Array, shape (obs_dim,)
         Estimated per-channel observation noise variances.
     """
+
+    def _masked_mean(x: Array, mask: Array) -> tuple[Array, Array]:
+        count = jnp.sum(mask, axis=(0, 1))
+        mean = jnp.sum(jnp.where(mask, x, 0.0), axis=(0, 1)) / jnp.maximum(count, 1)
+        return mean, count
+
     valid = jnp.isfinite(y)
     y_safe = jnp.where(valid, y, 0.0)
-    counts = jnp.sum(valid, axis=(0, 1))
-    mean_y = jnp.sum(y_safe, axis=(0, 1)) / jnp.maximum(counts, 1)
+    mean_y, _ = _masked_mean(y_safe, valid)
     yc = jnp.where(valid, y_safe - mean_y[None, None, :], 0.0)
-    var_y = jnp.sum(yc**2, axis=(0, 1)) / jnp.maximum(counts, 1)
+    var_y, _ = _masked_mean(yc**2, valid)
 
     v1 = valid[:, :-1, :] & valid[:, 1:, :]
-    c1 = jnp.sum(v1, axis=(0, 1))
-    diff1 = jnp.where(v1, y_safe[:, 1:, :] - y_safe[:, :-1, :], 0.0)
-    r_diff = 0.5 * jnp.sum(diff1**2, axis=(0, 1)) / jnp.maximum(c1, 1)
+    r_diff, c1 = _masked_mean(0.5 * (y_safe[:, 1:, :] - y_safe[:, :-1, :]) ** 2, v1)
 
     if y.shape[1] >= 3:
-        g1 = jnp.sum(jnp.where(v1, yc[:, :-1, :] * yc[:, 1:, :], 0.0), axis=(0, 1)) / (
-            jnp.maximum(c1, 1)
-        )
+        g1, _ = _masked_mean(yc[:, :-1, :] * yc[:, 1:, :], v1)
         v2 = valid[:, :-2, :] & valid[:, 2:, :]
-        c2 = jnp.sum(v2, axis=(0, 1))
-        g2 = jnp.sum(jnp.where(v2, yc[:, :-2, :] * yc[:, 2:, :], 0.0), axis=(0, 1)) / (
-            jnp.maximum(c2, 1)
-        )
+        g2, c2 = _masked_mean(yc[:, :-2, :] * yc[:, 2:, :], v2)
         sig_var = jnp.maximum(2.0 * g1 - g2, 0.0)
         r_nugget = jnp.clip(var_y - sig_var, 0.05 * r_diff, var_y)
         r_est = jnp.where(c2 > 0, r_nugget, jnp.minimum(r_diff, var_y))
@@ -180,11 +177,7 @@ def _fa_weight(
     n = y_flat.shape[0]
     cov_y = (y_flat.T @ y_flat) / jnp.maximum(n - 1, 1)
     noise_arr = jnp.asarray(obs_noise_var, dtype=cov_y.dtype)
-    if noise_arr.ndim == 1:
-        noise_mat = jnp.diag(noise_arr)
-    else:
-        noise_mat = noise_arr * jnp.eye(cov_y.shape[0], dtype=cov_y.dtype)
-    cov_signal = cov_y - noise_mat
+    cov_signal = cov_y.at[jnp.diag_indices(cov_y.shape[0])].add(-noise_arr)
 
     eigvals, eigvecs = jnp.linalg.eigh(cov_signal)
     eigvals = eigvals[::-1]
@@ -200,16 +193,19 @@ def _fa_weight(
     return C_fa * signs
 
 
-def _resolve_obs_noise_var(conf: Any) -> float | Array:
-    """Resolve observation noise variance from config.
+def _resolve_obs_noise_var(conf: Any, likelihood: Any = None) -> float | Array:
+    """Resolve observation noise variance for readout initialization.
 
     Resolution chain:
-    ``readout_init_conf.obs_noise_var`` → ``conf.cov`` → ``0.0``.
+    ``readout_init_conf.obs_noise_var`` → ``likelihood.cov()`` → ``conf.cov`` → ``0.0``.
 
     Parameters
     ----------
     conf : DictConfig
         Observation configuration.
+    likelihood : Any, optional
+        Initialized likelihood instance. When present and exposing ``cov()``,
+        its estimated noise variance is preferred over ``conf.cov``.
 
     Returns
     -------
@@ -218,9 +214,11 @@ def _resolve_obs_noise_var(conf: Any) -> float | Array:
     """
     init_conf = conf.get("readout_init_conf", None)
     if init_conf is not None and init_conf.get("obs_noise_var", None) is not None:
-        val = init_conf.obs_noise_var
-        arr = jnp.asarray(val)
+        arr = jnp.asarray(init_conf.obs_noise_var)
         return float(arr) if arr.ndim == 0 else arr
+    cov_fn = getattr(likelihood, "cov", None)
+    if cov_fn is not None:
+        return cov_fn()
     if conf.get("cov", None) is not None:
         arr = jnp.asarray(conf.cov)
         return float(arr) if arr.ndim == 0 else arr
@@ -228,14 +226,14 @@ def _resolve_obs_noise_var(conf: Any) -> float | Array:
 
 
 @register_readout_init("fa")
-def _fa_init(y: Array, conf: Any) -> tuple[Array, Array]:
+def _fa_init(y: Array, conf: Any, likelihood: Any = None) -> tuple[Array, Array]:
     """Factor Analysis readout initializer.
 
     Estimates the loading matrix *C* and bias *b* in two stages:
 
     1. **Bias** — per-step or grand mean of the observations.
     2. **Weight** — eigendecomposition of the signal covariance after
-       subtracting isotropic observation noise.
+       subtracting isotropic or per-channel diagonal observation noise.
 
     The ``obs_noise_var`` is resolved via :func:`_resolve_obs_noise_var`.
 
@@ -245,6 +243,8 @@ def _fa_init(y: Array, conf: Any) -> tuple[Array, Array]:
         Observations.
     conf : DictConfig
         Observation configuration (``obs_conf``).
+    likelihood : Any, optional
+        Initialized likelihood instance.
 
     Returns
     -------
@@ -255,7 +255,8 @@ def _fa_init(y: Array, conf: Any) -> tuple[Array, Array]:
     """
     bias = _init_bias(y, conf.get("n_steps", 0))
     y_centered = y - bias
-    C = _fa_weight(y_centered, conf.latent_dim, _resolve_obs_noise_var(conf))
+    noise_var = _resolve_obs_noise_var(conf, likelihood)
+    C = _fa_weight(y_centered, conf.latent_dim, noise_var)
     return C, bias
 
 
@@ -545,18 +546,7 @@ class GLM(Observation):
                     f"Registered: {list(_READOUT_INIT)}."
                 )
             init_fn = _READOUT_INIT[init_name]
-            init_conf = self.conf
-            readout_init_conf = init_conf.get("readout_init_conf", None)
-            has_explicit_noise = (
-                readout_init_conf is not None
-                and readout_init_conf.get("obs_noise_var", None) is not None
-            )
-            if not has_explicit_noise and hasattr(likelihood, "cov"):
-                r_vec = [float(x) for x in likelihood.cov()]
-                init_conf = OmegaConf.merge(
-                    init_conf, {"readout_init_conf": {"obs_noise_var": r_vec}}
-                )
-            weight, bias = init_fn(y, init_conf)
+            weight, bias = init_fn(y, self.conf, likelihood)
 
             if weight is not None:
                 readout = readout.set_weight(likelihood.link_weight(weight, bias))
@@ -744,10 +734,14 @@ class Gaussian(eqx.Module, strict=True):
     unconstrained_cov: Array
     conf: Any = eqx.field(static=True)
 
+    @staticmethod
+    def _cov_to_free(cov: Array) -> Array:
+        return unconstrain_positive(jnp.maximum(cov - _MIN_VARIANCE, _EPS))
+
     def __init__(self, conf, key):  # pyright: ignore[reportMissingSuperCall]
         self.conf = conf
         cov = jnp.array(conf.get("cov", jnp.ones(conf.observation_dim)))
-        self.unconstrained_cov = unconstrain_positive(jnp.maximum(cov, _EPS))
+        self.unconstrained_cov = self._cov_to_free(cov)
 
     @staticmethod
     def link(y: Array) -> Array:
@@ -772,6 +766,12 @@ class Gaussian(eqx.Module, strict=True):
         del bias
         return weight
 
+    def with_cov(self, cov: Array) -> "Gaussian":
+        """Return a copy with diagonal observation variance set to ``cov``."""
+        return eqx.tree_at(
+            lambda leaf: leaf.unconstrained_cov, self, self._cov_to_free(cov)
+        )
+
     def initialize(self, t: Array, y: Array, u: Array, c: Array) -> "Gaussian":
         """Initialize diagonal observation noise via model-free lag-1/2 nugget.
 
@@ -784,8 +784,7 @@ class Gaussian(eqx.Module, strict=True):
         has_valid = jnp.any(jnp.isfinite(y), axis=(0, 1))
         r_est = estimate_gaussian_obs_cov(y)
         r_new = jnp.where(has_valid, r_est, self.cov())
-        free = unconstrain_positive(jnp.maximum(r_new - _MIN_VARIANCE, _EPS))
-        return eqx.tree_at(lambda leaf: leaf.unconstrained_cov, self, free)
+        return self.with_cov(r_new)
 
     def cov(self):
         """
@@ -812,7 +811,7 @@ class Gaussian(eqx.Module, strict=True):
         t: Array,
         moment: Array,
         y: Array,
-        approx: Approx,
+        approx,
         mc_size: int,
         readout,
     ) -> Array:

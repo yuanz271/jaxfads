@@ -9,9 +9,9 @@ import equinox as eqx
 import jax
 from jax import numpy as jnp
 
-from ..constraints import _EPS, _MIN_VARIANCE, unconstrain_positive
+from ..constraints import _EPS
 from ..distributions.mvn import MVN
-from ..observations import quadratic_diag
+from ..observations import Gaussian, quadratic_diag
 from .transforms import register_model_transformation
 
 
@@ -29,6 +29,28 @@ def _project_psd(cov, floor):
     cov = 0.5 * (cov + cov.T)
     eigenvalues, eigenvectors = jnp.linalg.eigh(cov)
     return (eigenvectors * jnp.maximum(eigenvalues, floor)) @ eigenvectors.T
+
+
+def _exact_em_q_hat_diag(q_diag, residual, cov_t_diag, cov_pred_diag):
+    cov_pred_diag = jnp.maximum(cov_pred_diag, _EPS)
+    k_q = q_diag / cov_pred_diag
+    e_tilde = k_q * residual
+    raw_diag = e_tilde**2 + (k_q**2) * cov_t_diag + q_diag * (1.0 - k_q)
+    return jnp.mean(raw_diag, axis=(0, 1))
+
+
+def _exact_em_q_hat_full(q, residual, cov_t, cov_pred):
+    cov_pred = 0.5 * (cov_pred + jnp.swapaxes(cov_pred, -1, -2))
+    # Solve P_pred @ X = Q => K_q = Q @ P_pred^{-1} = X^T
+    x = jnp.linalg.solve(cov_pred, jnp.broadcast_to(q, cov_pred.shape))
+    k_q = jnp.swapaxes(x, -1, -2)
+    e_tilde = jnp.einsum("...ij,...j->...i", k_q, residual)
+    mean_term = jnp.einsum("...i,...j->...ij", e_tilde, e_tilde)
+    cond_var = jnp.einsum("...ij,...jk,...lk->...il", k_q, cov_t, k_q) + (
+        q - jnp.einsum("...ij,...jk->...ik", k_q, q)
+    )
+    q_hat = jnp.mean(mean_term + cond_var, axis=(0, 1))
+    return 0.5 * (q_hat + q_hat.T)
 
 
 def gaussian_observation_stat(t, y, mean, cov, readout):
@@ -58,7 +80,7 @@ class GaussianObservationMstep:
         _natural, moment, _predictive = forward
         observation = model.observation
         likelihood = observation.likelihood
-        if not hasattr(likelihood, "unconstrained_cov"):
+        if not isinstance(likelihood, Gaussian):
             return model
         mean_f, cov_f = model.latent_moments(moment)
         stat = gaussian_observation_stat(t, y, mean_f, cov_f, observation.readout)
@@ -68,10 +90,7 @@ class GaussianObservationMstep:
         r_target = sums / jnp.maximum(counts, 1)
         r_current = likelihood.cov()
         r_new = _ema(r_current, r_target, self.update_rate)
-        free = unconstrain_positive(jnp.maximum(r_new - _MIN_VARIANCE, _EPS))
-        new_likelihood = eqx.tree_at(
-            lambda leaf: leaf.unconstrained_cov, likelihood, free
-        )
+        new_likelihood = likelihood.with_cov(r_new)
         new_observation = eqx.tree_at(
             lambda leaf: leaf.likelihood, observation, new_likelihood
         )
@@ -79,7 +98,7 @@ class GaussianObservationMstep:
 
     def frozen_paths(self, model) -> list[str]:
         likelihood = getattr(model.observation, "likelihood", None)
-        if likelihood is None or not hasattr(likelihood, "unconstrained_cov"):
+        if not isinstance(likelihood, Gaussian):
             return []
         return ["observation.likelihood.unconstrained_cov"]
 
@@ -134,44 +153,31 @@ class MVNNoiseMstep:
         unpack = jax.vmap(jax.vmap(approx.unpack))
         mean_t, cov_t = unpack(moment[:, 1:])
         mean_f, cov_pred = unpack(predictive_moment[:, 1:])
-        _, q = approx.unpack(approx.canon_to_moment(approx.free_to_canon(model.noise)))
+        q = approx.free_to_cov(model.noise)
         residual = mean_t - mean_f
         d = residual.shape[-1]
 
         if approx.is_diagonal:
-            q_diag = jnp.diagonal(q)
-            cov_t_diag = jnp.diagonal(cov_t, axis1=-2, axis2=-1)
-            cov_pred_diag = jnp.maximum(
-                jnp.diagonal(cov_pred, axis1=-2, axis2=-1), _EPS
+            q_cur = jnp.diagonal(q)
+            q_hat = _exact_em_q_hat_diag(
+                q_cur,
+                residual,
+                jnp.diagonal(cov_t, axis1=-2, axis2=-1),
+                jnp.diagonal(cov_pred, axis1=-2, axis2=-1),
             )
-            k_q = q_diag / cov_pred_diag
-            e_tilde = k_q * residual
-            raw_diag = e_tilde**2 + (k_q**2) * cov_t_diag + q_diag * (1.0 - k_q)
-            q_hat_diag = jnp.mean(raw_diag, axis=(0, 1))
-            prior_diag = jnp.full((d,), self.q_scale, dtype=q_hat_diag.dtype)
-            cov_diag = (q_hat_diag + self.q_prior_fraction * prior_diag) / (
-                1.0 + self.q_prior_fraction
-            )
-            cov_diag = _ema(q_diag, cov_diag, self.update_rate)
-            cov = jnp.diag(jnp.maximum(cov_diag, _EPS))
+            prior = jnp.full((d,), self.q_scale, dtype=q_hat.dtype)
         else:
-            cov_pred = 0.5 * (cov_pred + jnp.swapaxes(cov_pred, -1, -2))
-            # Solve P_pred @ X = Q => K_q = Q @ P_pred^{-1} = X^T
-            x = jnp.linalg.solve(cov_pred, jnp.broadcast_to(q, cov_pred.shape))
-            k_q = jnp.swapaxes(x, -1, -2)
-            e_tilde = jnp.einsum("...ij,...j->...i", k_q, residual)
-            mean_term = jnp.einsum("...i,...j->...ij", e_tilde, e_tilde)
-            cond_var = jnp.einsum("...ij,...jk,...lk->...il", k_q, cov_t, k_q) + (
-                q - jnp.einsum("...ij,...jk->...ik", k_q, q)
-            )
-            q_hat = jnp.mean(mean_term + cond_var, axis=(0, 1))
-            q_hat = 0.5 * (q_hat + q_hat.T)
+            q_cur = q
+            q_hat = _exact_em_q_hat_full(q, residual, cov_t, cov_pred)
             prior = self.q_scale * jnp.eye(d, dtype=q_hat.dtype)
-            cov = (q_hat + self.q_prior_fraction * prior) / (
-                1.0 + self.q_prior_fraction
-            )
-            cov = _ema(q, cov, self.update_rate)
-            cov = _project_psd(cov, _EPS)
+
+        target = (q_hat + self.q_prior_fraction * prior) / (1.0 + self.q_prior_fraction)
+        cov = _ema(q_cur, target, self.update_rate)
+        cov = (
+            jnp.diag(jnp.maximum(cov, _EPS))
+            if approx.is_diagonal
+            else _project_psd(cov, _EPS)
+        )
 
         free = approx.cov_to_free(cov)
         return eqx.tree_at(lambda leaf: leaf.noise, model, free)

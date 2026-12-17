@@ -200,7 +200,9 @@ class MVN(Approx):
 
     def __eq__(self, other: object) -> bool:
         return (
-            type(self) is type(other) and self._identity_key() == other._identity_key()
+            isinstance(other, type(self))
+            and type(self) is type(other)
+            and self._identity_key() == other._identity_key()
         )
 
     def __hash__(self) -> int:
@@ -378,7 +380,7 @@ class MVN(Approx):
     ) -> tuple[Array, Array]:
         """See base class.
 
-        Deterministic unscented-transform sigma points when
+        Deterministic symmetric Hadamard sigma points when
         ``use_sigma_points=True`` (constructor kwarg); otherwise falls back
         to the base class's plain Monte Carlo default via ``super()``, so
         this class stays in sync with any future change to that default
@@ -475,6 +477,11 @@ class MVN(Approx):
         moment = self.pack(jnp.zeros(d, dtype=cov.dtype), cov)
         return self.canon_to_free(self.moment_to_canon(moment))
 
+    def free_to_cov(self, free: Array) -> Array:
+        """Decode free-form parameters into a covariance matrix."""
+        _, cov = self.unpack(self.canon_to_moment(self.free_to_canon(free)))
+        return cov
+
     # ---------------------------------------------------------------------
     # initialization
     # ---------------------------------------------------------------------
@@ -542,7 +549,9 @@ def _hadamard_offsets(dim: int) -> np.ndarray:
     while h.shape[0] < m:
         h = np.block([[h, h], [h, -h]])
     h_d = h[:, :dim]
-    return np.concatenate((h_d, -h_d), axis=0)
+    out = np.concatenate((h_d, -h_d), axis=0)
+    out.setflags(write=False)
+    return out
 
 
 def _hadamard_transition_points(
@@ -564,7 +573,7 @@ def _hadamard_transition_points(
     offsets = jnp.asarray(_hadamard_offsets(dim), dtype=mean.dtype)
     n_points = offsets.shape[0]
 
-    if approx._layout.is_diag:
+    if approx.is_diagonal:
         std = jnp.sqrt(jnp.maximum(jnp.diag(cov), 0.0))
         points = mean[None, :] + offsets * std[None, :]
     else:

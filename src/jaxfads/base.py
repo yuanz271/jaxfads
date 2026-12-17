@@ -191,15 +191,15 @@ class Approx(SubclassRegistryMixin, ABC):
         -------
         points : Array, shape (n_points, state_dim)
         weights : Array, shape (n_points,)
-            Nonnegative-summing-to-1 by default; overrides may use signed
-            weights (e.g. unscented-transform weights).
+            Nonnegative weights summing to 1 by default; custom overrides
+            may supply other weights summing to 1.
 
         Notes
         -----
-        Default: plain Monte Carlo via :func:`_monte_carlo_transition_points`
-        (today's behavior, bit-for-bit). Approximations may override this
-        with a deterministic point set (e.g. unscented-transform sigma
-        points) -- see ``MVN(use_sigma_points=True)`` and
+        Default: plain Monte Carlo via :func:`_monte_carlo_transition_points`.
+        Approximations may override this with a deterministic point set
+        (e.g. symmetric Hadamard sigma points) -- see
+        ``MVN(use_sigma_points=True)`` and
         ``docs/algorithm.md#transition-point-propagation``.
         """
         return _monte_carlo_transition_points(self, key, moment, mc_size)

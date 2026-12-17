@@ -328,8 +328,8 @@ def test_expected_predictive_moment_partial_invalid():
     key = jr.key(42)
 
     # Pinned to use_sigma_points=False: this test is specifically about MC
-    # sample masking (see docstring); UT is covered separately by
-    # test_expected_predictive_moment_unscented_partial_invalid below.
+    # sample masking (see docstring); sigma points are covered separately by
+    # test_expected_predictive_moment_sigma_points_partial_invalid below.
     approx = MVN(dim=state_dim, rank=state_dim, use_sigma_points=False)
     noise = approx.canon_to_moment(approx.free_to_canon(approx.free_from_kw(scale=1.0)))
 
@@ -366,13 +366,13 @@ def test_expected_predictive_moment_all_invalid(diag):
 
 
 # -----------------------------------------------------------------------------
-# transition_points: unscented sigma points vs. plain MC
+# transition_points: symmetric Hadamard sigma points vs. plain MC
 # -----------------------------------------------------------------------------
 
 
-def test_transition_points_unscented_exact_for_linear_transition():
+def test_transition_points_sigma_points_exact_for_linear_transition():
     """Discriminative test for the transition-point propagation policy: for a linear
-    transition, the unscented transform's predicted mean/covariance
+    transition, symmetric Hadamard sigma points' predicted mean/covariance
     exactly matches the true linear-Gaussian pushforward
     (mean_true = A @ mean + b, cov_true = A @ cov @ A.T + Q); plain MC at
     a matched point count does not (residual sampling error)."""
@@ -381,7 +381,7 @@ def test_transition_points_unscented_exact_for_linear_transition():
     state_dim = 3
     key = jr.key(7)
 
-    approx_ut = MVN(dim=state_dim, rank=state_dim, use_sigma_points=True)
+    approx_sp = MVN(dim=state_dim, rank=state_dim, use_sigma_points=True)
     approx_mc = MVN(dim=state_dim, rank=state_dim, use_sigma_points=False)
 
     A = 0.9 * jnp.eye(state_dim) + 0.05 * jr.normal(jr.key(1), (state_dim, state_dim))
@@ -394,32 +394,33 @@ def test_transition_points_unscented_exact_for_linear_transition():
     mean = jr.normal(jr.key(3), (state_dim,))
     cov_free = jr.normal(jr.key(4), (state_dim, state_dim))
     cov = cov_free @ cov_free.T + 0.5 * jnp.eye(state_dim)
-    mp = approx_ut.pack(mean, cov)
+    mp = approx_sp.pack(mean, cov)
 
-    noise = approx_ut.canon_to_moment(
-        approx_ut.free_to_canon(approx_ut.free_from_kw(scale=0.3))
+    noise = approx_sp.canon_to_moment(
+        approx_sp.free_to_canon(approx_sp.free_from_kw(scale=0.3))
     )
-    _, Q = approx_ut.unpack(noise)
+    _, Q = approx_sp.unpack(noise)
 
     mean_true = A @ mean + b
     cov_true = A @ cov @ A.T + Q
 
     u, c = jnp.zeros(0), jnp.zeros(0)
-    mc_size_matched = 2 * state_dim + 1  # same f-evaluation count as UT
+    pts_sp, _ = approx_sp.transition_points(key, mp, mc_size=1)
+    mc_size_matched = pts_sp.shape[0]
 
-    result_ut = expected_predictive_moment(
-        key, mp, u, c, f, noise, approx_ut, mc_size_matched
+    result_sp = expected_predictive_moment(
+        key, mp, u, c, f, noise, approx_sp, mc_size_matched
     )
-    mean_ut, cov_ut = approx_ut.unpack(result_ut)
-    chex.assert_trees_all_close(mean_ut, mean_true, atol=1e-4)
-    chex.assert_trees_all_close(cov_ut, cov_true, atol=1e-4)
+    mean_sp, cov_sp = approx_sp.unpack(result_sp)
+    chex.assert_trees_all_close(mean_sp, mean_true, atol=1e-4)
+    chex.assert_trees_all_close(cov_sp, cov_true, atol=1e-4)
 
     result_mc = expected_predictive_moment(
         key, mp, u, c, f, noise, approx_mc, mc_size_matched
     )
     _, cov_mc = approx_mc.unpack(result_mc)
     # MC at the same point count has residual sampling error -- it should
-    # not land anywhere near UT's tolerance for the same comparison.
+    # not land anywhere near sigma points' tolerance for the same comparison.
     assert not jnp.allclose(cov_mc, cov_true, atol=1e-4)
 
 
@@ -438,7 +439,7 @@ def _coord_threshold_dynamics(
     return jnp.where(invalid, jnp.full_like(z, jnp.nan), z * 0.9)
 
 
-def test_expected_predictive_moment_unscented_partial_invalid():
+def test_expected_predictive_moment_sigma_points_partial_invalid():
     """When some deterministic sigma points produce NaN, weighted-masking
     renormalization still returns a finite predictive moment."""
     from jaxfads.distributions import MVN

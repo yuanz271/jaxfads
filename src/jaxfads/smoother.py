@@ -240,7 +240,7 @@ class XFADS(ConfModule):
         free_size = int(self.approx.free_size())
         param_size = int(self.approx.param_size())
 
-        is_nofilt_mode = str(self.conf.mode) == str(Mode.NOFILT)
+        is_nofilt_mode = self.conf.mode == Mode.NOFILT
         enc_free_size = int(self.conf.state_dim) if is_nofilt_mode else free_size
 
         enc_conf = _merge_subconf(
@@ -258,7 +258,7 @@ class XFADS(ConfModule):
         encoder_cls = Encoder.get_subclass(encoder_name)
         self.alpha_encoder = encoder_cls(enc_conf, ky)
 
-        if str(self.conf.mode) in (str(Mode.NOFILT), str(Mode.FILTER)):
+        if self.conf.mode in (Mode.NOFILT, Mode.FILTER):
             self.beta_encoder = None
         else:
             key, ky = jrnd.split(key)
@@ -488,11 +488,11 @@ class XFADS(ConfModule):
             if batch_beta_encode is None:
                 raise ValueError("beta_encoder is required for smooth and causal modes")
             key, beta_key = jrnd.split(key)
-            b_free = batch_beta_encode(a, key=beta_key)
-            b = batch_free_to_natural(b_free)
-            # Strictly future summary: b[:, t] summarizes a[:, t+1:T] with b[:, T-1] = 0
-            # (paper Eq. 18 / Eq. 29 convention beta_{t+1}, beta_{T+1} = 0).
-            b = jnp.concatenate((b[:, 1:], jnp.zeros_like(b[:, :1])), axis=1)
+            # Strictly future summary: encode a[:, 1:] in reverse so b[:, t]
+            # depends only on a[:, t+1:T] and b[:, T-1] = 0 (paper Eq. 18 / 29).
+            b_free = batch_beta_encode(a[:, 1:], key=beta_key)
+            b_future = batch_free_to_natural(b_free)
+            b = jnp.concatenate((b_future, jnp.zeros_like(a[:, :1])), axis=1)
 
             key, mask_key = jrnd.split(key)
             # DataMasker only uses shape[:2], so use alpha as mask reference.

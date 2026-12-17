@@ -45,7 +45,7 @@ def propagate_transition_points(
     Returns ``(zs, weights)``: the propagated points and their weights,
     shape ``(n_points, state_dim)`` and ``(n_points,)`` respectively.
     ``n_points`` may differ from ``mc_size`` -- deterministic
-    ``transition_points`` overrides (e.g. unscented-transform sigma
+    ``transition_points`` overrides (e.g. symmetric Hadamard sigma
     points) return a fixed count regardless of the requested ``mc_size``.
 
     Shared by :func:`expected_predictive_moment`, which adds noise afterward
@@ -81,8 +81,8 @@ def propagate_transition_points(
     key, subkey = jrnd.split(key)
     z, weights = approx.transition_points(subkey, moment, mc_size)
     n_points = z.shape[0]  # not mc_size -- deterministic policies may return
-    # a different, fixed point count (e.g. unscented-transform sigma points
-    # always return 2*dim + 1, regardless of the mc_size argument).
+    # a different, fixed point count (e.g. symmetric Hadamard sigma points
+    # return 2 * 2**ceil(log2(dim)), regardless of the mc_size argument).
     u_bc = jnp.broadcast_to(u, shape=(n_points,) + u.shape)
     c_bc = jnp.broadcast_to(c, shape=(n_points,) + c.shape)
     zs = jax.vmap(partial(f, key=key), in_axes=(0, 0, 0))(z, u_bc, c_bc)
@@ -103,7 +103,7 @@ def expected_predictive_moment(
     Compute expected predictive moment via a weighted point set from
     ``approx.transition_points`` (default: Monte Carlo; some ``Approx``
     implementations may override with a deterministic point set, e.g.
-    unscented-transform sigma points -- see
+    symmetric Hadamard sigma points -- see
     ``docs/algorithm.md#transition-point-propagation``).
 
     Implements Eq (12): ``μ̄_t = E_{π(z_{t-1})}[μ_θ(z_{t-1})]``
