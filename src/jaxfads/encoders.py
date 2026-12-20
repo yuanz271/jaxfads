@@ -18,7 +18,9 @@ import math
 from collections.abc import Callable
 
 import equinox as eqx
-from jax import Array, lax, nn as jnn, vmap
+from jax import Array, lax, vmap
+from jax import nn as jnn
+from jax import numpy as jnp
 from jax import random as jrnd
 from omegaconf import DictConfig
 
@@ -117,14 +119,31 @@ class BetaEncoder(Encoder):
         if conf.dropout is not None:
             self.dropout = eqx.nn.Dropout(conf.dropout)
 
-    def __call__(self, a: Array, *, key=None) -> Array:
+    def __call__(
+        self, a: Array, mask: Array | None = None, *, key=None
+    ) -> Array:
         """Encode a sequence of alpha updates into beta updates."""
+        if mask is None:
 
-        def step(h, inp):
-            h = self.cell(inp, h)
-            return h, h
+            def step(h, inp):
+                h = self.cell(inp, h)
+                return h, h
 
-        _, hs = lax.scan(step, init=self.h0, xs=a, reverse=True)
+            _, hs = lax.scan(step, init=self.h0, xs=a, reverse=True)
+        else:
+            # Hold h at h0 where mask is False (trailing steps with no future
+            # observations) so trailing missing padding cannot drift h0.
+            active = jnp.reshape(mask, (a.shape[0],)).astype(bool)
+
+            def step_masked(h, xs):
+                inp, is_active = xs
+                h_next = self.cell(inp, h)
+                h = jnp.where(is_active, h_next, h)
+                return h, h
+
+            _, hs = lax.scan(
+                step_masked, init=self.h0, xs=(a, active), reverse=True
+            )
 
         if self.dropout is not None:
             hs = self.dropout(hs, key=key)

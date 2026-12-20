@@ -463,11 +463,8 @@ class XFADS(ConfModule):
 
         batch_free_to_natural = vmap(vmap(approx.free_to_natural))
         batch_alpha_encode = vmap_with_key(vmap_with_key(self.alpha_encoder))
-        batch_beta_encode = (
-            None if self.beta_encoder is None else vmap_with_key(self.beta_encoder)
-        )
 
-        def batch_encode_alpha(y: Array, key) -> Array:
+        def batch_encode_alpha(y: Array, key) -> tuple[Array, Array]:
             # handling missing values
             mask_y = jnp.all(
                 jnp.isfinite(y), axis=2, keepdims=True
@@ -482,16 +479,25 @@ class XFADS(ConfModule):
             key, mask_key = jrnd.split(key)
             mask_a = self.masker(y_clean, key=mask_key)
             a = jnp.where(mask_a, a, 0)  # pseudo missing values
-            return a
+            valid_a = mask_y & (mask_a > 0)
+            return a, valid_a
 
-        def batch_encode_beta(a: Array, key) -> Array:
-            if batch_beta_encode is None:
+        def batch_encode_beta(a: Array, valid_a: Array, key) -> Array:
+            beta_encoder = self.beta_encoder
+            if beta_encoder is None:
                 raise ValueError("beta_encoder is required for smooth and causal modes")
             key, beta_key = jrnd.split(key)
             # Strictly future summary: encode a[:, 1:] in reverse so b[:, t]
             # depends only on a[:, t+1:T] and b[:, T-1] = 0 (paper Eq. 18 / 29).
-            b_free = batch_beta_encode(a[:, 1:], key=beta_key)
+            # When no valid observations exist strictly after t (e.g. trailing
+            # NaN forecast/padding suffix), hold GRU state at h0 and force b = 0.
+            has_future = (
+                jnp.cumsum(valid_a[:, 1:][:, ::-1], axis=1)[:, ::-1] > 0
+            )
+            keys_beta = jrnd.split(beta_key, jnp.size(a, 0))
+            b_free = vmap(beta_encoder)(a[:, 1:], has_future, key=keys_beta)
             b_future = batch_free_to_natural(b_free)
+            b_future = jnp.where(has_future, b_future, 0)
             b = jnp.concatenate((b_future, jnp.zeros_like(a[:, :1])), axis=1)
 
             key, mask_key = jrnd.split(key)
@@ -505,17 +511,17 @@ class XFADS(ConfModule):
 
         match self.conf.mode:
             case Mode.FILTER:
-                a = batch_encode_alpha(y, alpha_key)
+                a, _ = batch_encode_alpha(y, alpha_key)
                 smooth_batch = vmap(partial(core.filter, self))
                 return smooth_batch(keys, t, a, u, c)
             case Mode.CAUSAL:
-                a = batch_encode_alpha(y, alpha_key)
-                b = batch_encode_beta(a, beta_key)
+                a, valid_a = batch_encode_alpha(y, alpha_key)
+                b = batch_encode_beta(a, valid_a, beta_key)
                 smooth_batch = vmap(partial(core.causal, self))
                 return smooth_batch(keys, t, a, b, u, c)
             case Mode.SMOOTH:
-                a = batch_encode_alpha(y, alpha_key)
-                b = batch_encode_beta(a, beta_key)
+                a, valid_a = batch_encode_alpha(y, alpha_key)
+                b = batch_encode_beta(a, valid_a, beta_key)
                 smooth_batch = vmap(partial(core.smooth, self))
                 return smooth_batch(keys, t, a, b, u, c)
             case Mode.NOFILT:

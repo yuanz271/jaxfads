@@ -146,6 +146,66 @@ def test_causal_mode_beta_is_strictly_future_with_zero_terminal():
     assert jnp.isfinite(pred_c).all()
 
 
+@pytest.mark.parametrize("mode", ["smooth", "causal"])
+def test_trailing_nan_suffix_matches_truncated_prefix_and_pure_forecast(mode):
+    """Trailing NaN observations must zero beta and preserve the observed prefix."""
+    t_obs, t_tot = 4, 9
+    conf = make_model_conf(mode=mode, observation_dim=3, state_dim=2, mc_size=2)
+    t_full, y_full, u_full, c_full = make_sample_data(
+        n_trials=2, n_steps=t_tot, observation_dim=3, seed=7
+    )
+    model = XFADS(conf, jr.key(0)).initialize(t_full, y_full, u_full, c_full)
+
+    y_nan = y_full.at[:, t_obs:, :].set(jnp.nan)
+    nat_nan, mom_nan, pred_nan = model(t_full, y_nan, u_full, c_full, key=jr.key(11))
+    nat_pre, mom_pre, pred_pre = model(
+        t_full[:, :t_obs],
+        y_full[:, :t_obs],
+        u_full[:, :t_obs],
+        c_full[:, :t_obs],
+        key=jr.key(11),
+    )
+
+    # Observed prefix [0:t_obs] is unaffected by trailing NaN padding
+    chex.assert_trees_all_close(nat_nan[:, :t_obs], nat_pre, atol=1e-5)
+    chex.assert_trees_all_close(mom_nan[:, :t_obs], mom_pre, atol=1e-5)
+    chex.assert_trees_all_close(pred_nan[:, :t_obs], pred_pre, atol=1e-5)
+
+    # Forecast suffix [t_obs:] has alpha = beta = 0 => posterior == predictive
+    chex.assert_trees_all_close(mom_nan[:, t_obs:], pred_nan[:, t_obs:], atol=1e-5)
+
+    if mode == "causal":
+        conf_f = make_model_conf(
+            mode="filter", observation_dim=3, state_dim=2, mc_size=2
+        )
+        model_f = XFADS(conf_f, jr.key(0)).initialize(t_full, y_full, u_full, c_full)
+        nat_f, mom_f, _ = model_f(t_full, y_nan, u_full, c_full, key=jr.key(11))
+        # Last observed step t_obs - 1 and entire forecast tail match filter
+        chex.assert_trees_all_close(nat_nan[:, t_obs - 1 :], nat_f[:, t_obs - 1 :], atol=1e-5)
+        chex.assert_trees_all_close(mom_nan[:, t_obs - 1 :], mom_f[:, t_obs - 1 :], atol=1e-5)
+
+
+@pytest.mark.parametrize("mode", ["smooth", "causal"])
+def test_all_nan_observations_match_filter_prior_rollout(mode):
+    """All-NaN observations must produce pure prior rollouts with alpha = beta = 0."""
+    data = make_sample_data(n_trials=2, n_steps=5, observation_dim=3, seed=9)
+    t, y, u, c = data
+    y_all_nan = jnp.full_like(y, jnp.nan)
+
+    conf = make_model_conf(mode=mode, observation_dim=3, state_dim=2, mc_size=2)
+    conf_f = make_model_conf(mode="filter", observation_dim=3, state_dim=2, mc_size=2)
+    model = XFADS(conf, jr.key(0)).initialize(*data)
+    model_f = XFADS(conf_f, jr.key(0)).initialize(*data)
+
+    nat, mom, pred = model(t, y_all_nan, u, c, key=jr.key(13))
+    nat_f, mom_f, pred_f = model_f(t, y_all_nan, u, c, key=jr.key(13))
+
+    chex.assert_trees_all_close(nat, nat_f, atol=1e-5)
+    chex.assert_trees_all_close(mom, mom_f, atol=1e-5)
+    chex.assert_trees_all_close(mom, pred, atol=1e-5)
+    chex.assert_trees_all_close(pred, pred_f, atol=1e-5)
+
+
 def test_xfads_nofilt_mode():
     """XFADS should run end-to-end with mode='nofilt' and custom Encoder."""
     conf = make_model_conf(
