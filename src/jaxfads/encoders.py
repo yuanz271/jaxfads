@@ -18,7 +18,7 @@ import math
 from collections.abc import Callable
 
 import equinox as eqx
-from jax import Array, lax, vmap
+from jax import Array, lax, nn as jnn, vmap
 from jax import random as jrnd
 from omegaconf import DictConfig
 
@@ -67,6 +67,7 @@ class AlphaEncoder(Encoder):
             conf.width,
             conf.depth,
             key=key,
+            activation=jnn.swish,
             dropout=conf.dropout,
         )
 

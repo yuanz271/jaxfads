@@ -106,6 +106,9 @@ natural_params, moment_params, predictions = trained(
 1. `batch_size` must be divisible by the number of JAX devices.
 1. The trainer does not split data; build `valid_data` yourself and pass a
    `EpochHandler` for validation/best tracking.
+1. For trainable MLP dynamics, keep a bounded activation (`jax.nn.tanh`, the
+   `make_mlp` default) and use `depth >= 2`; see
+   [Designing Trainable Neural Dynamics](dynamics.md#designing-trainable-neural-dynamics).
 
 ## Next Docs
 

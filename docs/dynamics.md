@@ -158,6 +158,77 @@ XFADS separates three conceptual spaces:
 - `validate_integrator(integrator) -> None`: fail-fast integrator compatibility check.
 - `frozen_paths() -> list[str]`: receiver-relative leaf paths that remain frozen.
 
+## Designing Trainable Neural Dynamics
+
+XFADS intentionally leaves trainable neural dynamics to user code (via
+`Dynamics` subclasses and `jaxfads.nn.make_mlp`). Because latent transitions
+are applied recursively during both variational filtering and autonomous
+rollouts, three architectural choices strongly affect stability and learned
+vector-field quality:
+
+1. **Prefer bounded activations (`jax.nn.tanh`) over unbounded ones (`swish`, `relu`).**
+   `make_mlp` defaults to `jax.nn.tanh` for this reason. Unbounded,
+   asymptotically linear activations (`swish`, `relu`) are risky for recursive
+   dynamics: outside the compact data support, an MLP with an asymptotically
+   linear activation behaves like
+   $f_\theta(r\hat u) \approx r A(\hat u)\hat u$. Any extrapolated direction
+   with a positive radial component causes exponential divergence in rollouts
+   and inflates propagated sigma-point variance $P_f = \mathrm{Cov}(f(z))$
+   whenever posterior uncertainty $P_t$ pushes sigma points off the attractor.
+   With `jax.nn.tanh`, $f_\theta$ is globally bounded with vanishing
+   tail Jacobian ($J_f(z) \to 0$), preventing finite-time blow-up and bounding
+   sigma-point variance.
+   - **Caveat (input scale):** `tanh` saturates if latent coordinates are large
+     ($\|z\| \gg 1$). Standardize latents to $O(1)$—which `GLM.initialize` with
+     `readout_init="fa"` provides automatically—or scale inputs inside the
+     dynamics module.
+   - **If you use an unbounded activation:** include explicit linear damping
+     (e.g., $-\gamma z + g_\theta(z)$) so the vector field remains dissipative
+     away from the data manifold.
+
+2. **Use at least two hidden layers (`depth >= 2`) for nonlinear vector fields.**
+   A single hidden layer ($f(z) = \sum_k w_{2,k}\tanh(w_{1,k}^\top z + b_{1,k}) + b_2$)
+   is a sum of global 1-D ridge functions extending to $\pm\infty$ orthogonal to
+   each $w_{1,k}$. Approximating localized 2-D/3-D structure—such as a limit
+   cycle separating an unstable interior from a contracting exterior, or
+   multiplicative terms like $z_1^2 z_2$—forces large canceling ridge weights
+   that distort the flow field off the data manifold. This failure becomes
+   especially visible once exact-EM `MVNNoiseMstep` shrinks $Q$ tightly around
+   low-noise trajectories, making the dynamics precision penalty $Q^{-1}$ stiff.
+   With `depth >= 2`, the second hidden layer composes half-planes into localized
+   features with well-conditioned weights.
+
+3. **Parameterize derivatives (`Euler`/`RK4`) or residuals rather than direct next-state maps.**
+   Returning $\dot z = f_\theta(z)$ with `Euler`/`RK4` (or a discrete residual
+   $z + g_\theta(z)$ with `Identity`) avoids spending network capacity learning
+   the identity map and prevents saturating `tanh` from clamping the state range
+   directly.
+
+Minimal continuous-time MLP dynamics template:
+
+```python
+from jaxfads.base import Dynamics
+from jaxfads.nn import make_mlp
+
+
+class MLPDynamics(Dynamics):
+    net: object
+
+    def __init__(self, conf, key):
+        self.conf = conf
+        self.net = make_mlp(
+            conf.state_dim,
+            conf.state_dim,
+            width=conf.width,
+            depth=conf.depth,  # use depth >= 2 for nonlinear vector fields
+            key=key,
+        )
+
+    def eval(self, z, u, c, *, key=None):
+        del u, c, key
+        return self.net(z)
+```
+
 ## Configuration Example (Continuous)
 
 ```yaml
