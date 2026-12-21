@@ -563,7 +563,7 @@ def _hadamard_transition_points(
     """Deterministic symmetric Hadamard sigma points with uniform positive weights.
 
     Ignores ``key`` and ``mc_size``; point count is ``2 * 2**ceil(log2(dim))``
-    (in ``[2*dim, 4*dim - 2]``, strictly ``2*dim`` when ``dim`` is a power of 2).
+    (in ``[2*dim, max(2, 4*dim - 4)]``, strictly ``2*dim`` when ``dim`` is a power of 2).
     All weights are strictly positive (``1 / n_points``), guaranteeing PSD
     predictive covariances and avoiding float32 weight cancellation.
     """
@@ -577,7 +577,7 @@ def _hadamard_transition_points(
         std = jnp.sqrt(jnp.maximum(jnp.diag(cov), 0.0))
         points = mean[None, :] + offsets * std[None, :]
     else:
-        chol = jnp.linalg.cholesky(cov + _EPS * jnp.eye(dim, dtype=cov.dtype))
+        chol = jnp.linalg.cholesky(cov)
         points = mean[None, :] + offsets @ chol.T
 
     weights = jnp.full((n_points,), 1.0 / n_points, dtype=mean.dtype)

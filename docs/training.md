@@ -374,11 +374,12 @@ this model-free $R$ fixed throughout training, omit `gaussian_observation` from
 `model_transformations` and add `"observation.likelihood.unconstrained_cov"` to
 `freeze_paths`.
 
-**Caveats.** The estimator assumes temporally white measurement noise and
-sufficiently fine sampling ($\omega\Delta t \ll 1$). Temporally correlated
-sensor noise appears in $\hat\gamma_{y,d}(1), \hat\gamma_{y,d}(2)$ and is
-attributed to signal rather than $R$; in that case, supply `obs_noise_var`
-explicitly.
+**Caveats.** The estimator assumes temporally white measurement noise, a
+slowly varying mean, and sufficiently fine sampling ($\omega\Delta t \ll 1$).
+Temporally correlated sensor noise appears in $\hat\gamma_{y,d}(1), \hat\gamma_{y,d}(2)$
+and is attributed to signal rather than $R$, while abrupt step jumps in a
+time-varying mean (`n_steps > 0`) are attributed to $R$; in those cases, supply
+`obs_noise_var` explicitly.
 
 ### MVN process-noise update
 

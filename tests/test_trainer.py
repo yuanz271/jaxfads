@@ -261,6 +261,42 @@ def test_mvn_noise_mstep_exact_em_fixed_point_and_kl_monotonicity(
         assert _mean_kl(q_new) <= _mean_kl(q_old) + 1e-6
 
 
+@pytest.mark.parametrize("rank", [0, 3])
+def test_mvn_noise_mstep_stable_under_float32_unpack_cancellation(
+    gaussian_model_conf, rank
+):
+    """Exact EM must stay PSD and bounded when large means cause float32 unpack cancellation."""
+    d = 3
+    gaussian_model_conf.state_dim = d
+    gaussian_model_conf.approx_kwargs = {"rank": rank}
+    q_init = 1e-3 * jnp.eye(d, dtype=jnp.float32)
+    model = MVNNoiseMstep(q_scale=1e-3, q_prior_fraction=0.0).initialize(
+        XFADS(gaussian_model_conf, jrnd.key(0)), key=jrnd.key(1)
+    )
+    approx = model.approx
+
+    # Large mean causes MVN.unpack(pack(m, Q)) to lose Q in float32 (P_pred < Q).
+    m = jnp.full((d,), 300.0, dtype=jnp.float32)
+    r = jnp.full((d,), 0.01, dtype=jnp.float32)
+    p_t = 1e-3 * jnp.eye(d, dtype=jnp.float32)
+    pred_mom = approx.pack(m, q_init)
+    post_mom = approx.pack(m + r, p_t)
+    predictive = jnp.stack([pred_mom, pred_mom])[None]
+    posterior = jnp.stack([post_mom, post_mom])[None]
+
+    updated = MVNNoiseMstep(q_scale=1e-3, q_prior_fraction=0.0)(
+        model,
+        (None, None, None, None),
+        (jnp.zeros_like(posterior), posterior, predictive),
+        key=jrnd.key(2),
+    )
+    q_new = approx.free_to_cov(updated.noise)
+    chex.assert_tree_all_finite(q_new)
+    assert float(jnp.min(jnp.linalg.eigvalsh(q_new))) > 0.0
+    # True Q_hat = r r^T + P_t (O(1e-3)), must not explode from k_q > 1
+    assert float(jnp.max(jnp.abs(q_new))) < 5e-3
+
+
 @pytest.mark.parametrize("q_scale", [0.0, -1.0, float("nan"), float("inf")])
 def test_mvn_noise_mstep_q_scale_must_be_positive_and_finite(q_scale):
     """q_scale is a scalar process variance, not an arbitrary scale."""

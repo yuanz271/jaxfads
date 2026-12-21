@@ -26,28 +26,35 @@ def _ema(current, target, rate):
 
 
 def _project_psd(cov, floor):
-    cov = 0.5 * (cov + cov.T)
+    cov = 0.5 * (cov + jnp.swapaxes(cov, -1, -2))
     eigenvalues, eigenvectors = jnp.linalg.eigh(cov)
-    return (eigenvectors * jnp.maximum(eigenvalues, floor)) @ eigenvectors.T
+    scaled = eigenvectors * jnp.maximum(eigenvalues, floor)[..., None, :]
+    return scaled @ jnp.swapaxes(eigenvectors, -1, -2)
 
 
 def _exact_em_q_hat_diag(q_diag, residual, cov_t_diag, cov_pred_diag):
-    cov_pred_diag = jnp.maximum(cov_pred_diag, _EPS)
-    k_q = q_diag / cov_pred_diag
+    # Enforce P_pred = Q + P_f with P_f >= 0 (guards against float32 unpack
+    # cancellation when ||m_f||^2 >> Q) and use Q(1 - K_q) = K_q P_f.
+    p_f_diag = jnp.maximum(cov_pred_diag - q_diag, 0.0)
+    cov_pred_safe = jnp.maximum(q_diag + p_f_diag, _EPS)
+    k_q = q_diag / cov_pred_safe
     e_tilde = k_q * residual
-    raw_diag = e_tilde**2 + (k_q**2) * cov_t_diag + q_diag * (1.0 - k_q)
+    raw_diag = e_tilde**2 + (k_q**2) * cov_t_diag + k_q * p_f_diag
     return jnp.mean(raw_diag, axis=(0, 1))
 
 
 def _exact_em_q_hat_full(q, residual, cov_t, cov_pred):
-    cov_pred = 0.5 * (cov_pred + jnp.swapaxes(cov_pred, -1, -2))
+    # Enforce P_pred = Q + P_f with P_f >= 0 (guards against float32 unpack
+    # cancellation when ||m_f||^2 >> Q) and use Q - K_q Q = K_q P_f >= 0.
+    p_f = _project_psd(cov_pred - q, 0.0)
+    cov_pred_safe = q + p_f
     # Solve P_pred @ X = Q => K_q = Q @ P_pred^{-1} = X^T
-    x = jnp.linalg.solve(cov_pred, jnp.broadcast_to(q, cov_pred.shape))
+    x = jnp.linalg.solve(cov_pred_safe, jnp.broadcast_to(q, cov_pred_safe.shape))
     k_q = jnp.swapaxes(x, -1, -2)
     e_tilde = jnp.einsum("...ij,...j->...i", k_q, residual)
     mean_term = jnp.einsum("...i,...j->...ij", e_tilde, e_tilde)
-    cond_var = jnp.einsum("...ij,...jk,...lk->...il", k_q, cov_t, k_q) + (
-        q - jnp.einsum("...ij,...jk->...ik", k_q, q)
+    cond_var = jnp.einsum("...ij,...jk,...lk->...il", k_q, cov_t, k_q) + jnp.einsum(
+        "...ij,...jk->...ik", k_q, p_f
     )
     q_hat = jnp.mean(mean_term + cond_var, axis=(0, 1))
     return 0.5 * (q_hat + q_hat.T)

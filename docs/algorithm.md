@@ -150,7 +150,7 @@ $H_M \in \{-1, +1\}^{M \times M}$ be the Sylvester Hadamard matrix
 ($H_M^\mathsf{T} H_M = M I_M$). Taking the first $D$ columns $H = H_M[:, :D]$
 and forming the symmetric offset matrix
 $U = \begin{bmatrix} H \\ -H \end{bmatrix} \in \{-1, +1\}^{2M \times D}$
-gives $2M \in [2D,\, 4D - 2]$ points ($2D$ whenever $D$ is a power of 2):
+gives $2M \in [2D,\, \max(2, 4D - 4)]$ points ($2D$ whenever $D$ is a power of 2):
 
 $$
 X_j = m + L U_{j,:}^\mathsf{T},
@@ -184,7 +184,7 @@ any $O(D)$-point Hadamard design, 4-way Walsh-dependent coordinate products
 satisfy $\sum_j w_j u_{j,a} u_{j,b} u_{j,c} u_{j,d} = 1 \neq 0$ (matching all
 4th moments with positive weights requires $\Omega(D^2)$ points), the point set
 inherits the coordinate ordering of the Cholesky factor $L$, and the point
-count jumps up to $4D - 2$ when $D$ is just above a power of 2.
+count jumps up to $4D - 4$ when $D \ge 2$ is just above a power of 2.
 
 `mc_size` is ignored when `use_sigma_points=True`. Non-finite per-point
 predictive moments are excluded and the remaining positive weights are
