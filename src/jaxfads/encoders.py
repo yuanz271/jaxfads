@@ -24,7 +24,7 @@ from jax import numpy as jnp
 from jax import random as jrnd
 from omegaconf import DictConfig
 
-from .base import Encoder
+from .base import ConfModule, Encoder
 from .nn import make_mlp
 
 
@@ -78,7 +78,7 @@ class AlphaEncoder(Encoder):
         return self.layer(y, key=key)
 
 
-class BetaEncoder(Encoder):
+class BetaEncoder(ConfModule):
     """Beta encoder for temporal dependency modeling in XFADS.
 
     The beta encoder is a GRU that processes sequences of alpha updates in
@@ -119,31 +119,32 @@ class BetaEncoder(Encoder):
         if conf.dropout is not None:
             self.dropout = eqx.nn.Dropout(conf.dropout)
 
-    def __call__(
-        self, a: Array, mask: Array | None = None, *, key=None
-    ) -> Array:
-        """Encode a sequence of alpha updates into beta updates."""
-        if mask is None:
+    def __call__(self, a: Array, mask: Array | None = None, *, key=None) -> Array:
+        """Encode a sequence of alpha updates into beta updates.
 
-            def step(h, inp):
-                h = self.cell(inp, h)
-                return h, h
+        Parameters
+        ----------
+        a : Array, shape (T, param_size)
+            Sequence of natural-parameter alpha updates.
+        mask : Array or None, optional
+            Boolean step mask of shape ``(T,)`` (or broadcastable to ``(T,)``).
+            Steps with ``mask[t] == False`` hold the GRU state unchanged.
+        key : Array or None, optional
+            PRNG key for dropout.
+        """
+        active = (
+            jnp.ones((a.shape[0],), dtype=bool)
+            if mask is None
+            else jnp.reshape(mask, (a.shape[0],)).astype(bool)
+        )
 
-            _, hs = lax.scan(step, init=self.h0, xs=a, reverse=True)
-        else:
-            # Hold h at h0 where mask is False (trailing steps with no future
-            # observations) so trailing missing padding cannot drift h0.
-            active = jnp.reshape(mask, (a.shape[0],)).astype(bool)
+        def step(h, xs):
+            inp, is_active = xs
+            h_next = self.cell(inp, h)
+            h = jnp.where(is_active, h_next, h)
+            return h, h
 
-            def step_masked(h, xs):
-                inp, is_active = xs
-                h_next = self.cell(inp, h)
-                h = jnp.where(is_active, h_next, h)
-                return h, h
-
-            _, hs = lax.scan(
-                step_masked, init=self.h0, xs=(a, active), reverse=True
-            )
+        _, hs = lax.scan(step, init=self.h0, xs=(a, active), reverse=True)
 
         if self.dropout is not None:
             hs = self.dropout(hs, key=key)

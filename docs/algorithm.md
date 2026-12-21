@@ -238,9 +238,9 @@ Code indexing convention:
 
 - **Alpha (local encoder)**: `α_t = NN(y_t)` — feedforward, captures
   instantaneous information from current observation
-- **Beta (backward encoder)**: GRU running backward in time over alpha outputs;
-  after converting to natural parameters, `XFADS` shifts it by one step so
-  `b_t` summarizes strictly future context `a_{t+1:T}` with `b_{T-1} = 0`
+- **Beta (backward encoder)**: GRU running backward in time over strictly future
+  alpha outputs `a_{1:T}`; `XFADS` encodes `a[:, 1:]` directly and appends
+  `b_{T-1} = 0` so `b_t` summarizes strictly future context `a_{t+1:T}`
 
 **Low-rank structure** (Eq 19, optional in this codebase): With
 `MVN(dim, rank=r)` where `r < dim`, encoders emit compact low-rank updates:
@@ -254,8 +254,15 @@ Combined: `K_t = [A_t, B_t] ∈ ℝ^{L×r}` with `r = r_α + r_β`.
 
 With default `MVN`, encoder outputs are dense full-parameter updates.
 
-**Missing data**: Setting `α_t = 0` when `y_t` is missing means the prior
-is not updated — a principled handling without special logic.
+**Missing data**: `XFADS.__call__` derives observation masks once at the call
+boundary and passes them to `encode_alpha` and `encode_beta`. Setting
+`α_t = 0` when `y_t` is missing avoids updating the filtering prior at step
+`t`. For trailing missing suffixes (where no valid observations exist strictly
+after `t`), `BetaEncoder` holds its reverse-GRU state at `h_0` and `encode_beta`
+sets `β_t = 0`, so trailing `NaN` forecast/padding steps leave the observed
+prefix invariant and produce pure prior rollouts (`α_t = β_t = 0`). Interior
+missing steps remain active in the reverse GRU so elapsed time across gaps is
+preserved.
 
 ## Efficient Implementation
 

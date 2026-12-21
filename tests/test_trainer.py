@@ -295,6 +295,22 @@ def test_gaussian_observation_mstep_ema_averages_variance_space(
     )
 
 
+def test_gaussian_observation_mstep_preserves_cov_on_all_nan_channel(
+    gaussian_model_conf, gaussian_sample_data
+):
+    model = XFADS(gaussian_model_conf, jrnd.key(0)).initialize(*gaussian_sample_data)
+    t, y, u, c = gaussian_sample_data
+    y_missing = y.at[:, :, 0].set(jnp.nan)
+    forward = model(t, y_missing, u, c, key=jrnd.key(1))
+    current = model.observation.likelihood.cov()
+    updated = GaussianObservationMstep(update_rate=1.0)(
+        model, (t, y_missing, u, c), forward, key=jrnd.key(2)
+    )
+    chex.assert_trees_all_close(
+        updated.observation.likelihood.cov()[0], current[0], atol=1e-6
+    )
+
+
 @pytest.mark.parametrize("rank", [0, 2])
 def test_mvn_noise_mstep_ema_averages_covariance_space(gaussian_model_conf, rank):
     d = 2

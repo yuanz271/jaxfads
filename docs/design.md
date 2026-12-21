@@ -200,9 +200,8 @@ alpha = _free_to_natural(encoder(y))
   `jnp.array([])` if unused). It returns **moment parameters** (expected
   sufficient statistics) `E[T(z_t) | z_{t-1}]` in a flat vector form.
 - Point-set averaging across propagated points of `z_{t-1}` is handled outside
-  the distribution (in `core.expected_predictive_moment` /
-  `core._average_predictive_moment`) via weighted averaging over
-  `approx.transition_points`.
+  the distribution (in `core.expected_predictive_moment`) via weighted averaging
+  over `approx.transition_points`.
 - Encoder outputs remain flat arrays in the approximation's encoder free-form
   space and are converted directly via `approx.free_to_natural(free_flat)`.
   For `MVN`, `free_to_natural` maps `[h, d_free, L]` to

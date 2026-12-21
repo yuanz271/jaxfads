@@ -87,8 +87,8 @@ class GaussianObservationMstep:
         valid = jnp.isfinite(y)
         sums = jnp.sum(jnp.where(valid, stat, 0), axis=(0, 1))
         counts = jnp.sum(valid, axis=(0, 1))
-        r_target = sums / jnp.maximum(counts, 1)
         r_current = likelihood.cov()
+        r_target = jnp.where(counts > 0, sums / jnp.maximum(counts, 1), r_current)
         r_new = _ema(r_current, r_target, self.update_rate)
         new_likelihood = likelihood.with_cov(r_new)
         new_observation = eqx.tree_at(

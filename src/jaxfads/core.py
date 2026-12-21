@@ -152,13 +152,6 @@ def expected_predictive_moment(
     be non-finite.
     """
     zs, weights = propagate_transition_points(key, moment, u, c, f, approx, mc_size)
-    return _average_predictive_moment(zs, weights, noise, approx)
-
-
-def _average_predictive_moment(
-    zs: Array, weights: Array, noise: Array, approx: Approx
-) -> Array:
-    """Average predictive moments over an already-propagated point set."""
     predictive_moment_samples = jax.vmap(
         partial(approx.predictive_moment, noise=noise)
     )(zs)
@@ -171,13 +164,11 @@ def _average_predictive_moment(
     safe = jnp.where(valid[:, None], predictive_moment_samples, 0.0)
     w_valid = jnp.where(valid, weights, 0.0)
     w_sum = jnp.sum(w_valid)
-    avg = jnp.where(
+    return jnp.where(
         w_sum > 0,
         jnp.sum(w_valid[:, None] * safe, axis=0) / w_sum,
         jnp.full(predictive_moment_samples.shape[-1:], jnp.nan),
     )
-
-    return avg
 
 
 class Mode(StrEnum):
@@ -265,10 +256,9 @@ def _site_filter(
         key, ky = jrnd.split(key)
         site_t, u_tm1, c_tm1 = obs
         moment_tm1 = approx.natural_to_moment(nature_tm1)
-        zs, weights = propagate_transition_points(
-            ky, moment_tm1, u_tm1, c_tm1, f, approx, mc_size
+        moment_p_t = expected_predictive_moment(
+            ky, moment_tm1, u_tm1, c_tm1, f, noise, approx, mc_size
         )
-        moment_p_t = _average_predictive_moment(zs, weights, noise, approx)
         nature_p_t = approx.moment_to_natural(moment_p_t)
         nature_t = nature_p_t + site_t
         return (key, nature_t), (moment_p_t, nature_t)
@@ -333,18 +323,15 @@ def _parallel_predictive_moments(
     """Compute one-step predictive moments in parallel from posterior moments."""
     approx = model.approx
     noise = approx.canon_to_moment(approx.free_to_canon(model.noise))
-    f = model.transition
-    mc_size = model.conf.mc_size
-
     keys = jrnd.split(key, moment.shape[0] - 1)
-
-    def _step(key_i, moment_tm1_i, u_i, c_i):
-        zs, weights = propagate_transition_points(
-            key_i, moment_tm1_i, u_i, c_i, f, approx, mc_size
-        )
-        return _average_predictive_moment(zs, weights, noise, approx)
-
-    moment_p_rest = jax.vmap(_step)(keys, moment[:-1], u[:-1], c[:-1])
+    step = partial(
+        expected_predictive_moment,
+        f=model.transition,
+        noise=noise,
+        approx=approx,
+        mc_size=model.conf.mc_size,
+    )
+    moment_p_rest = jax.vmap(step)(keys, moment[:-1], u[:-1], c[:-1])
     moment_p_1 = approx.natural_to_moment(model.prior_natural())[None]
     return jnp.vstack((moment_p_1, moment_p_rest))
 

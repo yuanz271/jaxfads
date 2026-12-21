@@ -473,3 +473,69 @@ def test_gaussian_initialize_handles_missing_and_short_sequences():
     chex.assert_tree_all_finite(gn.cov())
     chex.assert_trees_all_close(gn.cov()[:2], jnp.full((2,), 4.0), rtol=0.2)
     chex.assert_trees_all_close(gn.cov()[2], g.cov()[2])
+
+
+@pytest.mark.parametrize("likelihood", ["Gaussian", "Poisson"])
+@pytest.mark.parametrize("n_steps", [0, 8])
+def test_glm_initialize_handles_missing_observations(likelihood, n_steps):
+    """GLM.initialize masks NaNs consistently across bias, FA readout, and R."""
+    latent_dim, obs_dim, n_trials, t_obs, t_tot = 2, 5, 16, 5, 8
+    z = jrnd.normal(jrnd.key(20), (n_trials, t_tot, latent_dim))
+    c_true = 0.5 * jrnd.normal(jrnd.key(21), (obs_dim, latent_dim))
+    if likelihood == "Poisson":
+        y_full = jrnd.poisson(jrnd.key(22), 4.0 * jnp.exp(z @ c_true.T)).astype(
+            jnp.float32
+        )
+        conf_full = _poisson_conf(latent_dim, obs_dim, n_steps=n_steps)
+        conf_pre = _poisson_conf(latent_dim, obs_dim, n_steps=(t_obs if n_steps else 0))
+    else:
+        y_full = z @ c_true.T + 0.3 * jrnd.normal(
+            jrnd.key(22), (n_trials, t_tot, obs_dim)
+        )
+        conf_full = _gaussian_conf(latent_dim, obs_dim, n_steps=n_steps)
+        conf_pre = _gaussian_conf(
+            latent_dim, obs_dim, n_steps=(t_obs if n_steps else 0)
+        )
+
+    t_full = jnp.broadcast_to(jnp.arange(t_tot), (n_trials, t_tot))
+    u_full = jnp.zeros((n_trials, t_tot, 0))
+    c_full = jnp.zeros((n_trials, t_tot, 0))
+
+    # 1. Trailing NaN suffix matches truncated observed prefix (bias + weight + cov).
+    y_suffix = y_full.at[:, t_obs:, :].set(jnp.nan)
+    glm_suffix = GLM(conf_full, jrnd.key(0)).initialize(
+        t_full, y_suffix, u_full, c_full
+    )
+    glm_pre = GLM(conf_pre, jrnd.key(0)).initialize(
+        t_full[:, :t_obs], y_full[:, :t_obs], u_full[:, :t_obs], c_full[:, :t_obs]
+    )
+    chex.assert_trees_all_close(
+        glm_suffix.readout.weight, glm_pre.readout.weight, atol=1e-5
+    )
+    if n_steps == 0:
+        chex.assert_trees_all_close(
+            glm_suffix.readout.layer.bias, glm_pre.readout.layer.bias, atol=1e-5
+        )
+    else:
+        chex.assert_trees_all_close(
+            glm_suffix.readout.biases[:t_obs], glm_pre.readout.biases, atol=1e-5
+        )
+        chex.assert_tree_all_finite(glm_suffix.readout.biases)
+    if likelihood == "Gaussian":
+        chex.assert_trees_all_close(
+            glm_suffix.likelihood.cov(), glm_pre.likelihood.cov(), atol=1e-5
+        )
+
+    # 2. Partial NaNs + completely NaN channel stay finite with zero dead-channel loading.
+    y_partial = y_full.at[:, :, -1].set(jnp.nan).at[0, 2, 1].set(jnp.nan)
+    glm_partial = GLM(conf_full, jrnd.key(0)).initialize(
+        t_full, y_partial, u_full, c_full
+    )
+    chex.assert_tree_all_finite(glm_partial.readout.weight)
+    chex.assert_trees_all_close(
+        glm_partial.readout.weight[-1], jnp.zeros((latent_dim,)), atol=1e-6
+    )
+    bias_arr = (
+        glm_partial.readout.layer.bias if n_steps == 0 else glm_partial.readout.biases
+    )
+    chex.assert_tree_all_finite(bias_arr)

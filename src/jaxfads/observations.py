@@ -81,8 +81,16 @@ def register_readout_init(name: str) -> Callable:
     return decorator
 
 
+def _masked_mean(
+    x: Array, mask: Array, axis: int | tuple[int, ...] = (0, 1)
+) -> tuple[Array, Array]:
+    count = jnp.sum(mask, axis=axis)
+    mean = jnp.sum(jnp.where(mask, x, 0.0), axis=axis) / jnp.maximum(count, 1)
+    return mean, count
+
+
 def _init_bias(y: Array, n_steps: int) -> Array:
-    """Compute mean bias from observations.
+    """Compute mean bias from observations, ignoring non-finite missing entries.
 
     Parameters
     ----------
@@ -90,7 +98,8 @@ def _init_bias(y: Array, n_steps: int) -> Array:
         Observations.
     n_steps : int
         Number of time-variant bias steps.  When ``> 0`` a per-step
-        mean is returned (for :class:`VariantBiasLinear`); otherwise
+        mean is returned (for :class:`VariantBiasLinear`), falling back to
+        the channel grand mean at steps with no finite observations; otherwise
         the grand mean is returned (for :class:`StationaryLinear`).
         When ``> 0``, ``y.shape[1]`` must equal ``n_steps``.
 
@@ -100,9 +109,12 @@ def _init_bias(y: Array, n_steps: int) -> Array:
         Bias of shape ``(obs_dim,)`` (stationary) or
         ``(T, obs_dim)`` (time-variant).
     """
+    valid = jnp.isfinite(y)
+    grand_mean, _ = _masked_mean(y, valid, axis=(0, 1))
     if n_steps > 0:
-        return jnp.mean(y, axis=0)  # (T, obs_dim)
-    return jnp.mean(y.reshape(-1, y.shape[-1]), axis=0)  # (obs_dim,)
+        step_mean, step_count = _masked_mean(y, valid, axis=0)
+        return jnp.where(step_count > 0, step_mean, grand_mean[None, :])
+    return grand_mean
 
 
 def estimate_gaussian_obs_cov(y: Array) -> Array:
@@ -123,12 +135,6 @@ def estimate_gaussian_obs_cov(y: Array) -> Array:
     Array, shape (obs_dim,)
         Estimated per-channel observation noise variances.
     """
-
-    def _masked_mean(x: Array, mask: Array) -> tuple[Array, Array]:
-        count = jnp.sum(mask, axis=(0, 1))
-        mean = jnp.sum(jnp.where(mask, x, 0.0), axis=(0, 1)) / jnp.maximum(count, 1)
-        return mean, count
-
     valid = jnp.isfinite(y)
     y_safe = jnp.where(valid, y, 0.0)
     mean_y, _ = _masked_mean(y_safe, valid)
@@ -156,6 +162,9 @@ def _fa_weight(
 ) -> Array:
     """Estimate Factor Analysis loading matrix from centred data.
 
+    Non-finite entries in ``y_centered`` are treated as missing and excluded
+    via pairwise sample covariance.
+
     Parameters
     ----------
     y_centered : Array, shape (N, T, obs_dim) or (N*T, obs_dim)
@@ -173,11 +182,20 @@ def _fa_weight(
         Loading matrix with sign disambiguation via skewness.
     """
     y_flat = y_centered.reshape(-1, y_centered.shape[-1])
-
-    n = y_flat.shape[0]
-    cov_y = (y_flat.T @ y_flat) / jnp.maximum(n - 1, 1)
-    noise_arr = jnp.asarray(obs_noise_var, dtype=cov_y.dtype)
-    cov_signal = cov_y.at[jnp.diag_indices(cov_y.shape[0])].add(-noise_arr)
+    valid = jnp.isfinite(y_flat)
+    y_safe = jnp.where(valid, y_flat, 0.0)
+    v = valid.astype(y_safe.dtype)
+    pair_counts = v.T @ v
+    cov_y = jnp.where(
+        pair_counts > 1,
+        (y_safe.T @ y_safe) / jnp.maximum(pair_counts - 1, 1),
+        0.0,
+    )
+    noise_arr = jnp.broadcast_to(
+        jnp.asarray(obs_noise_var, dtype=cov_y.dtype), (cov_y.shape[0],)
+    )
+    noise_diag = jnp.where(jnp.diag(pair_counts) > 1, noise_arr, 0.0)
+    cov_signal = cov_y.at[jnp.diag_indices(cov_y.shape[0])].add(-noise_diag)
 
     eigvals, eigvecs = jnp.linalg.eigh(cov_signal)
     eigvals = eigvals[::-1]
@@ -187,7 +205,7 @@ def _fa_weight(
     C_fa = eigvecs[:, :latent_dim] * jnp.sqrt(top_vals)  # (obs_dim, latent_dim)
 
     # Sign disambiguation via skewness
-    z_proj = y_flat @ C_fa
+    z_proj = y_safe @ C_fa
     signs = jnp.sign(jnp.sum(z_proj**3, axis=0))
     signs = jnp.where(signs == 0, 1.0, signs)
     return C_fa * signs
