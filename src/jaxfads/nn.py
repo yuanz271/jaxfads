@@ -38,7 +38,7 @@ def make_mlp(
     depth: int,
     *,
     key: Array,
-    activation: Callable = jnn.swish,
+    activation: Callable = jnn.tanh,
     final_bias: bool = True,
     final_activation: Callable | None = None,
     dropout: float | None = None,
@@ -58,7 +58,7 @@ def make_mlp(
         Number of hidden layers.
     key : Array
         PRNGKey for parameter initialization.
-    activation : Callable, default=jnn.swish
+    activation : Callable, default=jnn.tanh
         Activation function for hidden layers.
     final_bias : bool, default=True
         Whether to include bias in the final layer.

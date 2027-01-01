@@ -240,7 +240,7 @@ class XFADS(ConfModule):
         free_size = int(self.approx.free_size())
         param_size = int(self.approx.param_size())
 
-        is_nofilt_mode = str(self.conf.mode) == str(Mode.NOFILT)
+        is_nofilt_mode = self.conf.mode == Mode.NOFILT
         enc_free_size = int(self.conf.state_dim) if is_nofilt_mode else free_size
 
         enc_conf = _merge_subconf(
@@ -258,7 +258,7 @@ class XFADS(ConfModule):
         encoder_cls = Encoder.get_subclass(encoder_name)
         self.alpha_encoder = encoder_cls(enc_conf, ky)
 
-        if is_nofilt_mode:
+        if self.conf.mode in (Mode.NOFILT, Mode.FILTER):
             self.beta_encoder = None
         else:
             key, ky = jrnd.split(key)
@@ -463,57 +463,48 @@ class XFADS(ConfModule):
 
         batch_free_to_natural = vmap(vmap(approx.free_to_natural))
         batch_alpha_encode = vmap_with_key(vmap_with_key(self.alpha_encoder))
-        batch_beta_encode = (
-            None if self.beta_encoder is None else vmap_with_key(self.beta_encoder)
-        )
 
-        def batch_encode_alpha(y: Array, key) -> Array:
-            # handling missing values
-            mask_y = jnp.all(
-                jnp.isfinite(y), axis=2, keepdims=True
-            )  # nonfinite are missing values
-            y_clean = jnp.where(mask_y, y, 0)
-
-            key, alpha_key = jrnd.split(key)
-            a_free = batch_alpha_encode(y_clean, key=alpha_key)
+        def encode_alpha(y: Array, mask: Array, key: Array) -> Array:
+            y_clean = jnp.where(mask, y, 0)
+            a_free = batch_alpha_encode(y_clean, key=key)
             a = batch_free_to_natural(a_free)
-            a = jnp.where(mask_y, a, 0)  # missing values: no update
+            return jnp.where(mask, a, 0)
 
-            key, mask_key = jrnd.split(key)
-            mask_a = self.masker(y_clean, key=mask_key)
-            a = jnp.where(mask_a, a, 0)  # pseudo missing values
-            return a
+        def encode_beta(a: Array, mask: Array, key: Array) -> Array:
+            beta_encoder = self.beta_encoder
+            if beta_encoder is None:
+                raise ValueError("beta_encoder is required for smooth and causal modes")
+            # Strictly future summary: b[:, t] summarizes a[:, t+1:T], b[:, T-1] = 0
+            # (paper Eq. 18 / Eq. 29 convention beta_{t+1}, beta_{T+1} = 0).
+            keys_beta = jrnd.split(key, jnp.size(a, 0))
+            b_free = vmap(beta_encoder)(a[:, 1:], mask[:, :-1], key=keys_beta)
+            b_future = batch_free_to_natural(b_free)
+            b = jnp.concatenate((b_future, jnp.zeros_like(a[:, :1])), axis=1)
+            return jnp.where(mask, b, 0)
 
-        def batch_encode_beta(a: Array, key) -> Array:
-            if batch_beta_encode is None:
-                raise ValueError("beta_encoder is required for non-NOFILT modes")
-            key, beta_key = jrnd.split(key)
-            b_free = batch_beta_encode(a, key=beta_key)
-            b = batch_free_to_natural(b_free)
-
-            key, mask_key = jrnd.split(key)
-            # DataMasker only uses shape[:2], so use alpha as mask reference.
-            mask_b = self.masker(a, key=mask_key)
-            b = jnp.where(mask_b, b, 0)
-            return b
-
-        alpha_key, beta_key, rest_key = jrnd.split(key, 3)
+        alpha_key, mask_a_key, beta_key, mask_b_key, rest_key = jrnd.split(key, 5)
         keys = jrnd.split(rest_key, jnp.size(t, 0))
+
+        # Caller owns all mask construction (missing observations + dropout masks).
+        mask_y = jnp.all(jnp.isfinite(y), axis=2, keepdims=True)
+        mask_a = mask_y & (self.masker(y, key=mask_a_key) > 0)
 
         match self.conf.mode:
             case Mode.FILTER:
-                a = batch_encode_alpha(y, alpha_key)
+                a = encode_alpha(y, mask_a, alpha_key)
                 smooth_batch = vmap(partial(core.filter, self))
                 return smooth_batch(keys, t, a, u, c)
-            case Mode.CAUSAL:
-                a = batch_encode_alpha(y, alpha_key)
-                b = batch_encode_beta(a, beta_key)
-                smooth_batch = vmap(partial(core.causal, self))
-                return smooth_batch(keys, t, a, b, u, c)
-            case Mode.SMOOTH:
-                a = batch_encode_alpha(y, alpha_key)
-                b = batch_encode_beta(a, beta_key)
-                smooth_batch = vmap(partial(core.smooth, self))
+            case Mode.CAUSAL | Mode.SMOOTH:
+                a = encode_alpha(y, mask_a, alpha_key)
+                has_future = jnp.cumsum(mask_a[:, 1:][:, ::-1], axis=1)[:, ::-1] > 0
+                mask_future = jnp.concatenate(
+                    (has_future, jnp.zeros_like(mask_a[:, :1])), axis=1
+                )
+                b = encode_beta(a, mask_future, beta_key)
+                mask_b = self.masker(y, key=mask_b_key) > 0
+                b = jnp.where(mask_b, b, 0)
+                fn = core.causal if self.conf.mode == Mode.CAUSAL else core.smooth
+                smooth_batch = vmap(partial(fn, self))
                 return smooth_batch(keys, t, a, b, u, c)
             case Mode.NOFILT:
                 if not isinstance(approx, MomentUnpackable):
@@ -521,7 +512,6 @@ class XFADS(ConfModule):
                         "NOFILT mode currently requires an Approx with pack() "
                         "(e.g. MVN)."
                     )
-                mask_y = jnp.all(jnp.isfinite(y), axis=2, keepdims=True)
                 y_clean = jnp.where(mask_y, y, 0)
                 z_hat = batch_alpha_encode(y_clean, key=alpha_key)
 

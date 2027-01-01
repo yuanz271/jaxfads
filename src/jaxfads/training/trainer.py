@@ -53,12 +53,59 @@ DEFAULT_TRAINER_CONFIG = DictConfig({
     # be supplied separately for custom policies.
     "model_transformations": [
         {"name": "gaussian_observation"},
-        {"name": "mvn_noise", "q_scale": 1.0, "q_prior_fraction": 0.1},
+        {"name": "mvn_noise", "q_scale": 0.01, "q_prior_fraction": 0.0},
     ],
     # Optional list of dot-separated attribute paths to freeze.
     # Example: ["noise", "unconstrained_prior_natural"]
     "freeze_paths": [],
 })
+
+
+def _paths_overlap(a: str, b: str) -> bool:
+    """Whether two dot-separated attribute paths are equal or nested."""
+    return a == b or a.startswith(b + ".") or b.startswith(a + ".")
+
+
+def _collect_and_check_transform_paths(
+    model, model_transformations, conf_freeze_paths: list[str]
+) -> tuple[list[str], list[str]]:
+    """Validate transform frozen paths and return model/transform frozen paths."""
+    model_frozen_paths = [str(p) for p in model.frozen_paths()]
+    transform_paths: list[str] = []
+    for transform in model_transformations:
+        paths = [str(p) for p in transform.frozen_paths(model)]
+        model_overlap = sorted({
+            path
+            for path in paths
+            if any(_paths_overlap(path, frozen) for frozen in model_frozen_paths)
+        })
+        if model_overlap:
+            raise ValueError(
+                f"{type(transform).__name__} conflicts with model-frozen paths: "
+                f"{model_overlap}"
+            )
+        conf_overlap = sorted({
+            path
+            for path in paths
+            if any(_paths_overlap(path, frozen) for frozen in conf_freeze_paths)
+        })
+        if conf_overlap:
+            raise ValueError(
+                f"{type(transform).__name__} conflicts with freeze_paths: "
+                f"{conf_overlap}"
+            )
+        transform_overlap = sorted({
+            path
+            for path in paths
+            if any(_paths_overlap(path, owned) for owned in transform_paths)
+        })
+        if transform_overlap:
+            raise ValueError(
+                f"{type(transform).__name__} conflicts with another transform's "
+                f"frozen paths: {transform_overlap}"
+            )
+        transform_paths.extend(paths)
+    return model_frozen_paths, transform_paths
 
 
 def _resolve_attr_path(obj, parts: tuple[str, ...]):
@@ -357,8 +404,10 @@ def _run_training_loop(
 
         beta = beta_schedule(step) if beta_schedule is not None else 1.0
 
+        key_step, key_transforms = jr.split(key)
+
         def loss_fn(current_model):
-            key_loss, key_forward = jr.split(key)
+            key_loss, key_forward = jr.split(key_step)
             elbo_key = jr.fold_in(key_loss, 0)
             loss, forward = _loss_and_forward(
                 current_model, batch, key_forward, elbo_key, beta=beta
@@ -371,8 +420,12 @@ def _run_training_loop(
         params = eqx.filter(model, eqx.is_inexact_array)
         updates, opt_state = optimizer.update(grads, opt_state, params)
         model = eqx.apply_updates(model, updates)
-        for transform in model_transformations:
-            model = transform(model, batch, forward, key=key)
+        if model_transformations:
+            transform_keys = jr.split(key_transforms, len(model_transformations))
+            for transform, transform_key in zip(
+                model_transformations, transform_keys, strict=True
+            ):
+                model = transform(model, batch, forward, key=transform_key)
         return model, opt_state, step + 1, loss
 
     opt_state = optimizer.init(_copy_pytree(eqx.filter(model, eqx.is_inexact_array)))
@@ -518,22 +571,26 @@ def train(
     )
     model_transformations = configured_transforms + tuple(model_transformations)
 
-    model_frozen_paths = list(model.frozen_paths())
-    model_frozen_set = set(model_frozen_paths)
-    for transform in model_transformations:
-        overlap = model_frozen_set & set(transform.frozen_paths(model))
-        if overlap:
-            raise ValueError(
-                f"{type(transform).__name__} conflicts with model-frozen paths: "
-                f"{sorted(overlap)}"
-            )
+    conf_freeze_paths = [str(p) for p in conf.freeze_paths]
+    model_frozen_paths, transform_paths = _collect_and_check_transform_paths(
+        model, model_transformations, conf_freeze_paths
+    )
 
     t0 = time.perf_counter()
 
     key = jr.key(conf.seed)
     key, init_key = jr.split(key)
-    for transform in model_transformations:
-        model = transform.initialize(model, key=init_key)
+    if model_transformations:
+        init_keys = jr.split(init_key, len(model_transformations))
+        for transform, transform_init_key in zip(
+            model_transformations, init_keys, strict=True
+        ):
+            model = transform.initialize(model, key=transform_init_key)
+    # Re-evaluate frozen paths on the initialized model so the freeze mask
+    # matches the post-initialize structure and any new conflicts fail fast.
+    model_frozen_paths, transform_paths = _collect_and_check_transform_paths(
+        model, model_transformations, conf_freeze_paths
+    )
 
     # >>> Prepare sharding
     n_devices = len(jax.devices())
@@ -588,15 +645,8 @@ def train(
     # construction.
     params = eqx.filter(model, eqx.is_inexact_array)
     freeze_mask = jax.tree.map(lambda _: False, params)
-    transform_paths = [
-        path
-        for transform in model_transformations
-        for path in transform.frozen_paths(model)
-    ]
     freeze_paths = list(
-        dict.fromkeys(
-            [str(p) for p in conf.freeze_paths] + model_frozen_paths + transform_paths
-        )
+        dict.fromkeys(conf_freeze_paths + model_frozen_paths + transform_paths)
     )
     for path in freeze_paths:
         parts = tuple(path.split("."))

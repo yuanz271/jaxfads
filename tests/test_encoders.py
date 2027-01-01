@@ -77,6 +77,30 @@ def test_beta_encoder_supports_param_and_free_size_contract():
     chex.assert_tree_all_finite(out)
 
 
+def test_beta_encoder_trailing_mask_matches_truncated_prefix():
+    conf = OmegaConf.create(
+        {
+            "observation_dim": 10,
+            "param_size": 6,
+            "free_size": 5,
+            "width": 16,
+            "depth": 1,
+            "dropout": None,
+        }
+    )
+    encoder = BetaEncoder(conf, jrnd.key(5))
+
+    a_prefix = jrnd.normal(jrnd.key(6), (3, int(conf.param_size)))
+    a_padded = jnp.concatenate(
+        (a_prefix, jnp.zeros((4, int(conf.param_size)))), axis=0
+    )
+    mask = jnp.array([True, True, True, False, False, False, False])
+
+    out_prefix = encoder(a_prefix)
+    out_padded = encoder(a_padded, mask)
+    chex.assert_trees_all_close(out_padded[:3], out_prefix, atol=1e-6)
+
+
 def test_custom_encoder_subclass_shape():
     class SliceEncoder(Encoder):
         def __init__(self, conf, key=None):

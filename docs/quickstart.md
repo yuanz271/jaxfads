@@ -43,9 +43,10 @@ conf = OmegaConf.create(
             "model": "GLM",
             "likelihood": "Gaussian",
             "cov": [1.0] * 10,
+            # Retain configured cov instead of estimating R from data.
+            "noise_init": "configured",
             "norm_readout": False,
             "readout_init": "fa",
-            "readout_init_conf": {"obs_noise_var": 1.0},
         },
     }
 )
@@ -67,8 +68,11 @@ trainer_conf = OmegaConf.create(
         "max_epoch": 50,
         "batch_size": 16,
         "model_transformations": [
+            # Note: this M-step still updates R during training even with
+            # noise_init="configured". To keep R fixed, omit this transform and
+            # add "observation.likelihood.unconstrained_cov" to freeze_paths.
             {"name": "gaussian_observation"},
-            {"name": "mvn_noise", "q_scale": 1.0, "q_prior_fraction": 0.1},
+            {"name": "mvn_noise", "q_scale": 0.01, "q_prior_fraction": 0.0},
         ],
         "freeze_paths": [],
     }
@@ -106,6 +110,9 @@ natural_params, moment_params, predictions = trained(
 1. `batch_size` must be divisible by the number of JAX devices.
 1. The trainer does not split data; build `valid_data` yourself and pass a
    `EpochHandler` for validation/best tracking.
+1. For trainable MLP dynamics, keep a bounded activation (`jax.nn.tanh`, the
+   `make_mlp` default) and use `depth >= 2`; see
+   [Designing Trainable Neural Dynamics](dynamics.md#designing-trainable-neural-dynamics).
 
 ## Next Docs
 

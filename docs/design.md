@@ -165,7 +165,7 @@ Quick reference (public API):
 | Method | Signature | Role |
 |--------|-----------|------|
 | `sample_by_moment` | `(key, μ, n) → z` | Draw `n` samples from the distribution |
-| `transition_points` | `(key, μ, mc_size) → (points, weights)` | Prediction-step propagation policy (default: MC; `MVN` defaults to unscented-transform sigma points) |
+| `transition_points` | `(key, μ, mc_size) → (points, weights)` | Prediction-step propagation policy (default: MC; `MVN` defaults to symmetric Hadamard sigma points) |
 | `kl` | `(μ₁, μ₂) → scalar` | KL divergence `KL(p₁ ‖ p₂)` |
 | `predictive_moment` | `(z, noise) → μ_flat` | Conditional moment parameters `E[T(z_t) | z_{t-1}]` |
 
@@ -200,9 +200,8 @@ alpha = _free_to_natural(encoder(y))
   `jnp.array([])` if unused). It returns **moment parameters** (expected
   sufficient statistics) `E[T(z_t) | z_{t-1}]` in a flat vector form.
 - Point-set averaging across propagated points of `z_{t-1}` is handled outside
-  the distribution (in `core.expected_predictive_moment` /
-  `core._average_predictive_moment`) via weighted averaging over
-  `approx.transition_points`.
+  the distribution (in `core.expected_predictive_moment`) via weighted averaging
+  over `approx.transition_points`.
 - Encoder outputs remain flat arrays in the approximation's encoder free-form
   space and are converted directly via `approx.free_to_natural(free_flat)`.
   For `MVN`, `free_to_natural` maps `[h, d_free, L]` to
@@ -215,7 +214,7 @@ alpha = _free_to_natural(encoder(y))
 
 ## MVN Subclass
 
-`MVN(dim, rank, *, use_sigma_points=True, ut_alpha=1.0, ut_kappa=0.0)`
+`MVN(dim, rank, *, use_sigma_points=True)`
 implements a multivariate normal exponential family where `rank` controls the
 encoder precision structure and the internal EF layout:
 

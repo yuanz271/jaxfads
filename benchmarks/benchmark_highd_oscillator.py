@@ -242,7 +242,7 @@ def main() -> None:
                         "cov": [float(sigma_obs**2)] * args.obs_dim,
                         "norm_readout": False,
                         "dropout": 0.0,
-                        "readout_init_conf": {"obs_noise_var": float(sigma_obs**2)},
+                        "noise_init": "configured",
                     },
                 })
 

@@ -20,4 +20,5 @@ examples/*.pdf
 .pi/
 .pi-subagents/
 benchmarks/results/
+benchmarks/collapse_probes/
 issues/

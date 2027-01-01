@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import jax.random as jr
@@ -111,6 +112,7 @@ class MLPDynamics(Dynamics):
             conf.state_dim,
             width=conf.width,
             depth=conf.depth,
+            activation=jax.nn.tanh,
             key=key,
         )
 
@@ -496,9 +498,9 @@ def main() -> None:
         model="GLM",
         likelihood="Gaussian",
         cov=[float(sigma_obs**2)] * obs_dim,
+        noise_init="configured",
         norm_readout=False,
         dropout=0.0,
-        readout_init_conf=dict(obs_noise_var=float(sigma_obs**2)),
     )
     shared_conf = dict(
         mode="smooth",
@@ -529,7 +531,7 @@ def main() -> None:
         batch_size=batch_size,
         model_transformations=[
             {"name": "gaussian_observation"},
-            {"name": "mvn_noise", "q_scale": 1.0, "q_prior_fraction": 0.1},
+            {"name": "mvn_noise", "q_scale": 0.01, "q_prior_fraction": 0.0},
         ],
     )
 
@@ -538,6 +540,7 @@ def main() -> None:
     trainer_conf_lora = OmegaConf.create({
         **base_trainer_conf,
         "max_epoch": 100,
+        "model_transformations": [{"name": "gaussian_observation"}],
         # Keep transition noise fixed for this low-rank encoder demo.
         "freeze_paths": ["noise"],
     })
@@ -560,7 +563,7 @@ def main() -> None:
             input_dim=0,
             context_dim=0,
             width=32,
-            depth=1,
+            depth=2,
             dt=dt,
         ),
     })
@@ -691,6 +694,9 @@ def main() -> None:
     })
     model3 = XFADS(conf3, jr.key(321))
     model3 = model3.initialize(*train_data)
+    model3 = eqx.tree_at(
+        lambda m: m.noise, model3, model3.approx.free_from_kw(scale=0.01)
+    )
 
     handler3 = EpochHandler(valid_data=valid_data)
     train(model3, train_data, conf=trainer_conf_lora, on_epoch_end=handler3)

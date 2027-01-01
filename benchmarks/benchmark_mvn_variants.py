@@ -137,7 +137,7 @@ def main() -> None:
             cov=[float(sigma_obs**2)] * args.obs_dim,
             norm_readout=False,
             dropout=0.0,
-            readout_init_conf=dict(obs_noise_var=float(sigma_obs**2)),
+            noise_init="configured",
         ),
     )
 
@@ -177,9 +177,7 @@ def main() -> None:
                 conf=OmegaConf.create({
                     **trainer_conf,
                     "seed": seed,
-                    "model_transformations": trainer_conf[
-                        "model_transformations"
-                    ],
+                    "model_transformations": trainer_conf["model_transformations"],
                 }),
                 on_epoch_end=handler,
                 model_transformations=(),

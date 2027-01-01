@@ -306,6 +306,9 @@ def test_hida_matern_projection_matches_padded_readout(likelihood):
         M = jnp.asarray(_selection_matrix(model_hm.dynamics), dtype=C_k.dtype)
         model_pad = XFADS(conf_pad, jr.key(0))
         obs_pad = model_pad.observation.set_readout(weight=C_k @ M, bias=b_k)
+        obs_pad = eqx.tree_at(
+            lambda o: o.likelihood, obs_pad, model_hm.observation.likelihood
+        )
         model_pad = eqx.tree_at(lambda m: m.observation, model_pad, obs_pad)
 
         _, moment, moment_p = model_hm(t, y, u, c, key=jr.key(2))

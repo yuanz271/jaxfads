@@ -93,7 +93,12 @@ class MLPDynamics(Dynamics):
     def __init__(self, conf, key):
         self.conf = conf
         self.net = make_mlp(
-            conf.state_dim, conf.state_dim, width=conf.width, depth=conf.depth, key=key
+            conf.state_dim,
+            conf.state_dim,
+            width=conf.width,
+            depth=conf.depth,
+            activation=jax.nn.tanh,
+            key=key,
         )
 
     def eval(self, z, u, c, *, key=None):
@@ -230,6 +235,7 @@ def main():
             "model": "GLM",
             "likelihood": "Gaussian",
             "cov": [float(args.sigma_obs**2)] * args.obs_dim,
+            "noise_init": "configured",
             "norm_readout": False,
             "dropout": 0.0,
         },
@@ -256,6 +262,7 @@ def main():
             "learning_rate": 1e-3,
             "max_epoch": args.max_epoch,
             "batch_size": args.batch_size,
+            "model_transformations": [{"name": "gaussian_observation"}],
         })
         if freeze_q:
             trainer_conf.freeze_paths = ["noise"]
@@ -264,7 +271,7 @@ def main():
         # training -- f's gradient is then scaled by a fixed 1/Q, not a
         # shrinking one, so this isolates "does f learn better without a
         # moving, damping Q" from the accumulated epoch-local trainer path
-        # used by the automatic MAP-Q comparison below.
+        # used by the automatic exact-EM Q comparison below.
         trained = train(model, train_data, conf=trainer_conf, on_epoch_end=combined_cb)
         if use_mstep:
             q_diag_final = mstep_transition_diag(
@@ -329,6 +336,7 @@ def main():
                 "learning_rate": 1e-3,
                 "max_epoch": epochs_per_round,
                 "batch_size": args.batch_size,
+                "model_transformations": [{"name": "gaussian_observation"}],
                 "freeze_paths": ["noise"],
             })
             model = train(model, train_data, conf=trainer_conf)
@@ -367,8 +375,8 @@ def main():
         print(f"posterior-mean RMSE (aligned) vs true latent: {post_rmse:.5f}")
         return dict(name=name, q_final=q_trace[-1], flow_rmse=rmse, post_rmse=post_rmse)
 
-    def run_train_integrated(name, *, q_scale):
-        """Fully automatic epoch-level MAP-Q path through train()."""
+    def run_train_integrated(name, *, q_scale, q_prior_fraction=0.0):
+        """Fully automatic closed-form Q path through train()."""
         model = XFADS(conf, key_model).initialize(*train_data)
         approx = model.approx
 
@@ -379,7 +387,11 @@ def main():
             "batch_size": args.batch_size,
             "model_transformations": [
                 {"name": "gaussian_observation"},
-                {"name": "mvn_noise", "q_scale": q_scale, "q_prior_fraction": 0.1},
+                {
+                    "name": "mvn_noise",
+                    "q_scale": q_scale,
+                    "q_prior_fraction": q_prior_fraction,
+                },
             ],
         })
         model = train(
@@ -433,14 +445,15 @@ def main():
         prior_dof_frac=0.1,
     )
     result_d = run_train_integrated(
-        "D: automatic accumulated epoch-local train() MAP-Q",
-        q_scale=1.0,
+        "D: default train() exact-EM Q",
+        q_scale=0.01,
+        q_prior_fraction=0.0,
     )
 
     print("\n=== Summary ===")
     header = (
         f"{'metric':<20}{'A (joint)':<20}{'B (mstep)':<20}"
-        f"{'C (prototype alt. EM)':<25}{'D (epoch MAP-Q)':<22}"
+        f"{'C (prototype alt. EM)':<25}{'D (exact-EM Q)':<22}"
     )
     print(header)
     print(

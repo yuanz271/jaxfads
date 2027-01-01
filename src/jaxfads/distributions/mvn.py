@@ -28,8 +28,10 @@ Notes
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Literal, NamedTuple
 
+import numpy as np
 from jax import Array
 from jax import numpy as jnp
 from tensorflow_probability.substrates.jax import distributions as tfd
@@ -116,6 +118,25 @@ def _damping_inv(a: Array, damping: float = _EPS) -> Array:
     return jnp.linalg.solve(a + damping * eye, eye)
 
 
+def _stabilized_full_cholesky(cov: Array) -> Array:
+    """Cholesky of a full MVN covariance with fixed ``_EPS`` diagonal jitter.
+
+    ``unpack`` already adds ``_EPS * I`` to the reconstructed covariance.
+    Full-covariance Cholesky paths (sigma points, canonical conversion, KL,
+    and Monte Carlo sampling) add a second fixed ``_EPS * I`` here to improve
+    conditioning before ``jnp.linalg.cholesky``. The jitter is cheap and
+    scale-independent; there is no eigenvalue-based adaptive floor. It can
+    help zero or mildly near-singular finite covariances at moderate scales,
+    but it may round away at large covariance scales or be insufficient: severe
+    float32 cancellation (e.g. ``||m||² >> cov`` leaves the unpacked covariance
+    with a negative eigenvalue of magnitude greater than ``_EPS``) or remaining
+    indefiniteness can still produce non-finite factors.
+    """
+    dim = cov.shape[-1]
+    eye = jnp.eye(dim, dtype=cov.dtype)
+    return jnp.linalg.cholesky(cov + _EPS * eye)
+
+
 def _constrain_chol_full(chol_free: Array) -> Array:
     """Map unconstrained lower-triangular matrix to valid Cholesky factor."""
     tril = jnp.tril(chol_free)
@@ -174,8 +195,6 @@ class MVN(Approx):
         rank: int,
         *,
         use_sigma_points: bool = True,
-        ut_alpha: float = 1.0,
-        ut_kappa: float = 0.0,
     ):
         dim = int(dim)
         rank = int(rank)
@@ -190,21 +209,19 @@ class MVN(Approx):
         self._layout = _Layout(dim=dim, structure=structure)
         self._rank = rank
         self._use_sigma_points = use_sigma_points
-        self._ut_alpha = ut_alpha
-        self._ut_kappa = ut_kappa
 
     def _identity_key(self) -> tuple:
         return (
             self._layout,
             self._rank,
             self._use_sigma_points,
-            self._ut_alpha,
-            self._ut_kappa,
         )
 
     def __eq__(self, other: object) -> bool:
         return (
-            type(self) is type(other) and self._identity_key() == other._identity_key()
+            isinstance(other, MVN)
+            and type(self) is type(other)
+            and self._identity_key() == other._identity_key()
         )
 
     def __hash__(self) -> int:
@@ -272,10 +289,9 @@ class MVN(Approx):
 
         # full: J = diag(prec) + L @ L^T
         J = jnp.diag(diag_prec)
-        if self._rank > 0:
-            L = jnp.reshape(free[2 * d :], (d, self._rank))
-            J = J + L @ L.T
-            J = 0.5 * (J + J.T)
+        L = jnp.reshape(free[2 * d :], (d, self._rank))
+        J = J + L @ L.T
+        J = 0.5 * (J + J.T)
         return jnp.concatenate((h, J.ravel()))
 
     # ---------------------------------------------------------------------
@@ -365,7 +381,10 @@ class MVN(Approx):
             scale = jnp.sqrt(jnp.diag(cov))
             return tfd.MultivariateNormalDiag(mean, scale_diag=scale)
 
-        return tfd.MultivariateNormalFullCovariance(mean, cov)
+        # Use the same fixed-_EPS jittered Cholesky as sigma points and
+        # canonical conversion.
+        chol = _stabilized_full_cholesky(cov)
+        return tfd.MultivariateNormalTriL(loc=mean, scale_tril=chol)
 
     def sample_by_moment(self, key: Array, moment: Array, mc_size: int) -> Array:
         """See base class."""
@@ -382,16 +401,14 @@ class MVN(Approx):
     ) -> tuple[Array, Array]:
         """See base class.
 
-        Deterministic unscented-transform sigma points when
+        Deterministic symmetric Hadamard sigma points when
         ``use_sigma_points=True`` (constructor kwarg); otherwise falls back
         to the base class's plain Monte Carlo default via ``super()``, so
         this class stays in sync with any future change to that default
         instead of duplicating it.
         """
         if self._use_sigma_points:
-            return _unscented_transition_points(
-                self, key, moment, mc_size, alpha=self._ut_alpha, kappa=self._ut_kappa
-            )
+            return _hadamard_transition_points(self, key, moment, mc_size)
         return super().transition_points(key, moment, mc_size)
 
     # ---------------------------------------------------------------------
@@ -417,7 +434,6 @@ class MVN(Approx):
               ``prec_diag_free`` shape ``(D,)``.
         """
         loc, chol_free = self._layout.split_free(free)
-        d = self._layout.dim
 
         if self._layout.is_full:
             # free -> precision Cholesky -> invert -> covariance Cholesky
@@ -425,7 +441,7 @@ class MVN(Approx):
             prec = prec_chol @ prec_chol.T
             cov = _damping_inv(prec)
             cov = 0.5 * (cov + cov.T)
-            chol = jnp.linalg.cholesky(cov + _EPS * jnp.eye(d, dtype=cov.dtype))
+            chol = _stabilized_full_cholesky(cov)
         else:
             # free -> precision diagonal -> invert -> covariance Cholesky
             prec_diag = constrain_positive(chol_free)
@@ -434,24 +450,31 @@ class MVN(Approx):
 
         return MVNParam(loc=loc, chol=chol)
 
-    def canon_to_free(self, canon: MVNParam) -> Array:
-        """See base class."""
-        d = self._layout.dim
+    def _cov_to_prec_free(self, cov: Array) -> Array:
+        """Map a covariance to precision free parameters (no location part).
 
+        For full layout, symmetrizes ``cov``, inverts with diagonal damping,
+        symmetrizes the precision, and Cholesky-factors it with the canonical
+        fixed ``_EPS * I`` jitter. For diagonal layout, maps variances
+        elementwise to precision free parameters.
+        """
         if self._layout.is_full:
-            # covariance Cholesky -> precision -> precision Cholesky -> unconstrain
-            cov = canon.chol @ canon.chol.T
+            cov = 0.5 * (cov + cov.T)
             prec = _damping_inv(cov)
             prec = 0.5 * (prec + prec.T)
-            prec_chol = jnp.linalg.cholesky(prec + _EPS * jnp.eye(d, dtype=prec.dtype))
-            chol_free = _unconstrain_chol_full(prec_chol)
-            return jnp.concatenate((canon.loc, chol_free.ravel()))
-
-        # diagonal: covariance Cholesky -> precision diagonal -> unconstrain
-        var = jnp.diag(canon.chol) ** 2
+            prec_chol = _stabilized_full_cholesky(prec)
+            return _unconstrain_chol_full(prec_chol).ravel()
+        var = cov if cov.ndim == 1 else jnp.diag(cov)
         prec_diag = 1.0 / jnp.maximum(var, _EPS)
-        prec_free = unconstrain_positive(prec_diag)
-        return jnp.concatenate((canon.loc, prec_free))
+        return unconstrain_positive(prec_diag)
+
+    def canon_to_free(self, canon: MVNParam) -> Array:
+        """See base class."""
+        if self._layout.is_full:
+            cov = canon.chol @ canon.chol.T
+        else:
+            cov = jnp.diag(canon.chol) ** 2
+        return jnp.concatenate((canon.loc, self._cov_to_prec_free(cov)))
 
     # ---------------------------------------------------------------------
     # canon ↔ moment
@@ -467,7 +490,7 @@ class MVN(Approx):
         mean, cov = self.unpack(moment)
 
         if self._layout.is_full:
-            chol = jnp.linalg.cholesky(cov)
+            chol = _stabilized_full_cholesky(cov)
             return MVNParam(loc=mean, chol=chol)
 
         var = jnp.diag(cov)
@@ -478,8 +501,15 @@ class MVN(Approx):
     def cov_to_free(self, cov: Array) -> Array:
         """Encode a zero-mean covariance matrix ``cov`` into free-form parameters."""
         d = cov.shape[-1]
-        moment = self.pack(jnp.zeros(d, dtype=cov.dtype), cov)
-        return self.canon_to_free(self.moment_to_canon(moment))
+        return jnp.concatenate((
+            jnp.zeros(d, dtype=cov.dtype),
+            self._cov_to_prec_free(cov),
+        ))
+
+    def free_to_cov(self, free: Array) -> Array:
+        """Decode free-form parameters into a covariance matrix."""
+        canon = self.free_to_canon(free)
+        return canon.chol @ canon.chol.T
 
     # ---------------------------------------------------------------------
     # initialization
@@ -498,15 +528,8 @@ class MVN(Approx):
         diag = jnp.broadcast_to(jnp.asarray(scale, dtype=dtype), (d,))
         diag = jnp.maximum(diag, _EPS)
 
-        if self._layout.is_full:
-            cov = jnp.diag(diag)
-            chol = jnp.linalg.cholesky(cov + _EPS * jnp.eye(d, dtype=cov.dtype))
-            canon = MVNParam(loc=loc_arr, chol=chol)
-            return self.canon_to_free(canon)
-
-        chol_diag = jnp.sqrt(diag)
-        canon = MVNParam(loc=loc_arr, chol=jnp.diag(chol_diag))
-        return self.canon_to_free(canon)
+        chol = jnp.diag(jnp.sqrt(diag))
+        return self.canon_to_free(MVNParam(loc=loc_arr, chol=chol))
 
     # ---------------------------------------------------------------------
     # predictive moments
@@ -526,55 +549,65 @@ class MVN(Approx):
 
 
 # ---------------------------------------------------------------------------
-# unscented-transform transition points
+# symmetric Hadamard sigma points
 # ---------------------------------------------------------------------------
 
 
-def _unscented_transition_points(
+@lru_cache(maxsize=32)
+def _hadamard_offsets(dim: int) -> np.ndarray:
+    """Symmetric Hadamard offsets ``U`` in ``{-1, +1}^{2M x dim}`` with ``M = 2^ceil(log2(dim))``.
+
+    With uniform weights ``1 / (2M)``, the offsets satisfy:
+    - exact zero mean and exact identity covariance ``(1/(2M)) U^T U = I``,
+    - exact zero odd central moments (by ``+/-`` symmetry),
+    - exact off-diagonal 4th moments ``E[u_k^2 u_l^2] = 1``, and
+    - constant per-coordinate spread ``|u_{j,k}| = 1`` (avoiding the
+      ``sqrt(dim)`` straddling of axis-aligned UT sigma points in high ``dim``).
+    """
+    m = 1
+    while m < dim:
+        m *= 2
+    h = np.array([[1.0]], dtype=np.float64)
+    while h.shape[0] < m:
+        h = np.block([[h, h], [h, -h]])
+    h_d = h[:, :dim]
+    out = np.concatenate((h_d, -h_d), axis=0)
+    out.setflags(write=False)
+    return out
+
+
+def _hadamard_transition_points(
     approx: MVN,
     key: Array,
     moment: Array,
     mc_size: int,
-    *,
-    alpha: float,
-    kappa: float,
 ) -> tuple[Array, Array]:
-    """Deterministic ``2*dim + 1`` unscented-transform sigma points and
-    weights for ``approx``'s distribution.
+    """Deterministic symmetric Hadamard sigma points with uniform positive weights.
 
-    Standalone, composable, independently testable -- ``MVN.
-    transition_points`` merely delegates to it when ``use_sigma_points=True``.
-    Ignores ``key`` and ``mc_size`` (point count is always ``2*dim + 1``, not
-    ``mc_size``-controlled). See
-    ``docs/algorithm.md#transition-point-propagation`` for the derivation and
-    the reasoning behind using a single weight set (no
-    separate covariance/``beta`` weights) and the ``alpha=1.0, kappa=0.0``
-    default (chosen for float32 numerical stability, not the smaller
-    ``alpha`` common in the UKF literature).
+    Ignores ``key`` and ``mc_size``; point count is ``2 * 2**ceil(log2(dim))``
+    (in ``[2*dim, max(2, 4*dim - 4)]``, strictly ``2*dim`` when ``dim`` is a power of 2).
+    All weights are strictly positive (``1 / n_points``), guaranteeing PSD
+    predictive covariances and avoiding float32 weight cancellation. For
+    full MVNs the Cholesky factor is ``cholesky(P_hat + _EPS * I)`` where
+    ``P_hat`` is the unpacked covariance (which already includes its own
+    ``_EPS * I`` floor), so the point covariance matches the fixed-jitter
+    effective covariance rather than raw ``P``. The fixed jitter may round away
+    at large scales, so severe float32 cancellation or remaining
+    indefiniteness can still produce non-finite factors; no adaptive eigenvalue
+    floor is applied.
     """
     del key, mc_size
     mean, cov = approx.unpack(moment)
     dim = mean.shape[-1]
+    offsets = jnp.asarray(_hadamard_offsets(dim), dtype=mean.dtype)
+    n_points = offsets.shape[0]
 
-    lam = alpha**2 * (dim + kappa) - dim
-    c = dim + lam
-
-    if approx._layout.is_diag:
-        sqrt_c_col = jnp.sqrt(c * jnp.diag(cov))  # (dim,)
-        spread = jnp.diag(
-            sqrt_c_col
-        )  # (dim, dim), columns = sqrt(c) * e_i * sqrt(var_i)
+    if approx.is_diagonal:
+        std = jnp.sqrt(jnp.maximum(jnp.diag(cov), 0.0))
+        points = mean[None, :] + offsets * std[None, :]
     else:
-        chol = jnp.linalg.cholesky(cov + _EPS * jnp.eye(dim, dtype=cov.dtype))
-        spread = jnp.sqrt(c) * chol  # (dim, dim), columns are the spread directions
+        chol = _stabilized_full_cholesky(cov)
+        points = mean[None, :] + offsets @ chol.T
 
-    points = jnp.concatenate(
-        (mean[None, :], mean[None, :] + spread.T, mean[None, :] - spread.T),
-        axis=0,
-    )  # (2*dim + 1, dim)
-
-    w0 = jnp.asarray(lam / c, dtype=mean.dtype)
-    wi = jnp.full((2 * dim,), 1.0 / (2.0 * c), dtype=mean.dtype)
-    weights = jnp.concatenate((w0[None], wi), axis=0)
-
+    weights = jnp.full((n_points,), 1.0 / n_points, dtype=mean.dtype)
     return points, weights

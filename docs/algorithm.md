@@ -96,10 +96,11 @@ transition, evaluates the predictive moment at each point, and computes the
 weighted average. The process-noise moment is part of the predictive-moment
 operation, not the point-selection policy.
 
-#### Monte Carlo default
+#### Monte Carlo policy (base `Approx` default; opt-in for `MVN`)
 
-The default policy draws independent samples from the distribution represented
-by `moment` and assigns uniform weights:
+The base `Approx.transition_points` policy—and `MVN(use_sigma_points=False)`—draws
+independent samples from the distribution represented by `moment` and assigns
+uniform weights:
 
 $$
 z_i \sim q(z),
@@ -113,47 +114,113 @@ When `mc_size <= state_dim`, the between-point covariance has rank at most
 `mc_size - 1`; the resulting approximation can be poorly conditioned for a
 full-dimensional predictive spread.
 
-#### MVN unscented sigma points
+#### MVN symmetric Hadamard sigma points
 
-`MVN` uses deterministic unscented-transform sigma points by default. For a
-Gaussian posterior with mean $m$, covariance $P$, and dimension $D$:
+`MVN` uses deterministic symmetric Hadamard sigma points by default
+(`use_sigma_points=True`; set `use_sigma_points=False` to use Monte Carlo).
+
+**Issue and motivation (high-$D$ UT straddling vs. negative weights).**
+Consider any symmetric axis-aligned $2D+1$ unscented-transform (UT) rule
+$X_0 = m$, $X_{\pm i} = m \pm r L_{:,i}$ ($L L^\mathsf{T} = P$) with a single
+weight set $(w_0, w_i)$ used for moment-space averaging. Matching the
+covariance $P$ and normalization $\sum_j w_j = 1$ forces:
 
 $$
-\lambda = \alpha^2(D+\kappa)-D,
+2 w_i r^2 = 1 \implies w_i = \frac{1}{2 r^2},
 \qquad
-c=D+\lambda.
+w_0 = 1 - 2 D w_i = 1 - \frac{D}{r^2}.
 $$
 
-With $L L^\mathsf{T}=P$, the points are:
+This imposes a strict dilemma in high dimension $D$:
+
+- *Non-negative weights ($w_0 \ge 0$)* hold if and only if $r \ge \sqrt{D}$
+  (attained at $r = \sqrt{D}$, $w_0 = 0$, $w_i = \frac{1}{2D}$, the cubature
+  rule). Then every coordinate's 4th central moment is
+  $\sum_j w_j (u_{j,k})^4 = r^2 \ge D$ instead of the Gaussian value $3$,
+  causing $O(D)$ straddling error on nonlinear flows even when the extra
+  dimensions are completely decoupled.
+- *Smaller spread ($r < \sqrt{D}$, e.g. scaled UT $\alpha < 1$)* forces
+  $w_0 < 0$. Moment-space averaging $\bar\mu = \sum_j w_j \mu(X_j)$ is then no
+  longer a convex combination and can yield indefinite predictive covariances;
+  for example, on $f(z) = \sum_{i=1}^D z_i^2$ at $z \sim \mathcal{N}(0, I_D)$,
+  $\bar m = D$ and $\sum_j w_j f(X_j)^2 = D r^2$, giving predictive variance
+  $P_f = D(r^2 - D) < 0$ whenever $r < \sqrt{D}$.
+
+**Construction.** Let $M = 2^{\lceil \log_2 D \rceil}$ and let
+$H_M \in \{-1, +1\}^{M \times M}$ be the Sylvester Hadamard matrix
+($H_M^\mathsf{T} H_M = M I_M$). Taking the first $D$ columns $H = H_M[:, :D]$
+and forming the symmetric offset matrix
+$U = \begin{bmatrix} H \\ -H \end{bmatrix} \in \{-1, +1\}^{2M \times D}$
+gives $2M \in [2D,\, \max(2, 4D - 4)]$ points ($2D$ whenever $D$ is a power of 2):
 
 $$
-X_0=m,
+X_j = m + L U_{j,:}^\mathsf{T},
 \qquad
-X_i=m+\sqrt{c}\,L_{:,i},
-\qquad
-X_{D+i}=m-\sqrt{c}\,L_{:,i},
+w_j = \frac{1}{2M}
+\quad (j = 1, \ldots, 2M),
 $$
 
-for $i=1,\ldots,D$, with weights:
+where $L L^\mathsf{T} = \tilde P$, with $\tilde P$ the effective covariance used
+for propagation. Reconstructing covariance from packed second moments loses
+low-order float32 bits when $\|m\|^2 \gg P$, and a near-singular covariance can
+acquire small negative round-off eigenvalues. Let $\hat P$ be the unpacked
+covariance, which already includes the diagonal floor $\epsilon_0 I$
+($\epsilon_0 = \texttt{\_EPS}$): for diagonal MVN $\tilde P = \hat P$ is the
+recovered diagonal covariance (elementwise variances clamped below by
+$\epsilon_0$), so it is not necessarily the original $P$ under cancellation and
+needs no Cholesky jitter. For full MVN, Cholesky factorization of unpacked
+moment covariances (for sigma points, `moment_to_canon`, KL, and Monte Carlo
+sampling) adds a second fixed diagonal jitter $\epsilon_0 I$:
 
 $$
-w_0=\frac{\lambda}{c},
-\qquad
-w_i=\frac{1}{2c}
-\quad (i=1,\ldots,2D).
+\tilde P = \hat P + \epsilon_0 I.
 $$
 
-The default parameters are `ut_alpha=1.0` and `ut_kappa=0.0`, giving
-`2D+1` points, `w_0=0`, and noncentral weights `1/(2D)`. `mc_size` is
-ignored when sigma points are enabled; set `use_sigma_points=False` to use
-Monte Carlo. Full MVN layouts use a Cholesky covariance factor, while the
-`rank=0` layout uses its diagonal covariance factor.
+This jitter is cheap and scale-independent (no eigendecomposition is used). In
+exact arithmetic $\tilde P = P + 2\epsilon_0 I$, and in float32 when $\|m\|^2 \gg
+P$ the reconstructed $\hat P$ can already differ from $P$ non-isotropically due
+to round-off. Thus, for full MVN the sigma-point second moment is the effective
+*recovered* covariance $\tilde P$, not the raw underlying $P$. The fixed jitter
+can improve conditioning for zero/singular or mildly near-singular finite
+covariances at moderate scales, but it does not scale with covariance
+magnitude: at large scales an absolute $\epsilon_0$ jitter can round away, and
+severe float32 cancellation can still leave $\hat P + \epsilon_0 I$ indefinite
+and make Cholesky non-finite. There is no general positive-definiteness
+guarantee, adaptive eigenvalue floor, or fallback, and bits already lost in the
+packed moment are not recovered.
 
-Non-finite per-point predictive moments are excluded and the remaining valid
-weights are renormalized. If no positive valid weight remains, the predictive
-moment is non-finite. Very small scaled-UT `alpha` values can cause severe
-weight cancellation in float32; users overriding `ut_alpha` or `ut_kappa` are
-responsible for the resulting conditioning.
+**Properties.** With uniform strictly positive weights $w_j = 1/(2M)$:
+
+- **Exact 1st and 2nd moments:** $\sum_j w_j X_j = m$ exactly, and
+  $\sum_j w_j (X_j - m)(X_j - m)^\mathsf{T} = \frac{1}{M} L H^\mathsf{T} H L^\mathsf{T} = \tilde P$
+  (exact for all affine maps and for the mean of all quadratic maps). Thus,
+  both layouts represent a recovered covariance $\tilde P$, not necessarily
+  the original un-reconstructed $P$: for full MVN $\tilde P$ includes the
+  second fixed $\epsilon_0 I$ Cholesky jitter, while diagonal MVN has no
+  Cholesky jitter but still uses unpack's recovered diagonal variances and
+  absolute floor.
+- **Exact odd central moments:** all odd central moments vanish by $\pm H$
+  symmetry.
+- **Dimension-invariant spread and off-diagonal 4th moments:** every coordinate
+  satisfies $|u_{j,k}| = 1$ (eliminating $\sqrt{D}$ axial straddling while
+  preserving the Gaussian sphere radius $\|u_j\|_2 = \sqrt{D}$), and all
+  off-diagonal 4th moments match the Gaussian value
+  ($\sum_j w_j u_{j,k}^2 u_{j,\ell}^2 = 1$ for $k \neq \ell$, vs. $0$ for UT).
+- **Guaranteed PSD and conditioning:** every moment-space average is a convex
+  combination with uniform weights, guaranteeing PSD predictive covariances and
+  zero float32 weight cancellation.
+
+**Caveats.** Marginal 4th moments satisfy $\sum_j w_j u_{j,k}^4 = 1$ (bounded
+$O(1)$ sub-kurtosis vs. Gaussian $3$ and UT's $O(D)$ over-kurtosis). As with
+any $O(D)$-point Hadamard design, 4-way Walsh-dependent coordinate products
+satisfy $\sum_j w_j u_{j,a} u_{j,b} u_{j,c} u_{j,d} = 1 \neq 0$ (matching all
+4th moments with positive weights requires $\Omega(D^2)$ points), the point set
+inherits the coordinate ordering of the Cholesky factor $L$, and the point
+count jumps up to $4D - 4$ when $D \ge 2$ is just above a power of 2.
+
+`mc_size` is ignored when `use_sigma_points=True`. Non-finite per-point
+predictive moments are excluded and the remaining positive weights are
+renormalized; if no valid point remains, the predictive moment is non-finite.
 
 ### Step 2 — Variational Update (Eq 13)
 
@@ -196,16 +263,16 @@ The pseudo-observation parameters decompose into two additive components:
 ```
 
 Code indexing convention:
-- The implementation uses a beta tensor `b_t` at step `t` that corresponds to
-  paper `β_{t+1}`. In `BetaEncoder.__call__`, the reverse GRU steps over `a`
-  inclusive of `a[t]` (`hs[t] = GRU(a[t], hs[t+1])`), so `b[t]` summarizes
-  `a[t:T]` (with `b[T-1]` nonzero). This remains a valid variational site
-  parameterization for smoothing and causal reconstruction.
+- The implementation shifts the backward natural-parameter tensor by one step
+  (`b[:, t]` summarizes strictly future `a[:, t+1:T]`, with exact zero natural
+  update `b[:, T-1] = 0`), directly matching paper `β_{t+1}` and `β_{T+1} = 0`
+  in both `smooth` and `causal` modes.
 
 - **Alpha (local encoder)**: `α_t = NN(y_t)` — feedforward, captures
   instantaneous information from current observation
-- **Beta (backward encoder)**: `b_t = GRU(α_t, h_{t+1})` — GRU running
-  backward in time over alpha outputs, captures future (and current) context
+- **Beta (backward encoder)**: GRU running backward in time over strictly future
+  alpha outputs `a_{1:T}`; `XFADS` encodes `a[:, 1:]` directly and appends
+  `b_{T-1} = 0` so `b_t` summarizes strictly future context `a_{t+1:T}`
 
 **Low-rank structure** (Eq 19, optional in this codebase): With
 `MVN(dim, rank=r)` where `r < dim`, encoders emit compact low-rank updates:
@@ -219,8 +286,15 @@ Combined: `K_t = [A_t, B_t] ∈ ℝ^{L×r}` with `r = r_α + r_β`.
 
 With default `MVN`, encoder outputs are dense full-parameter updates.
 
-**Missing data**: Setting `α_t = 0` when `y_t` is missing means the prior
-is not updated — a principled handling without special logic.
+**Missing data**: `XFADS.__call__` derives observation masks once at the call
+boundary and passes them to `encode_alpha` and `encode_beta`. Setting
+`α_t = 0` when `y_t` is missing avoids updating the filtering prior at step
+`t`. For trailing missing suffixes (where no valid observations exist strictly
+after `t`), `BetaEncoder` holds its reverse-GRU state at `h_0` and `encode_beta`
+sets `β_t = 0`, so trailing `NaN` forecast/padding steps leave the observed
+prefix invariant and produce pure prior rollouts (`α_t = β_t = 0`). Interior
+missing steps remain active in the reverse GRU so elapsed time across gaps is
+preserved.
 
 ## Efficient Implementation
 
@@ -254,10 +328,23 @@ With the code indexing convention (`b_t ↔ β_{t+1}`), this is tracked as:
 
 In this codebase, inference-mode semantics are:
 
-- `mode="filter"`: alpha-only filtering (`λ̆_t`)
+- `mode="filter"`: alpha-only filtering (`λ̆_t`); no `beta_encoder` is constructed
 - `mode="smooth"`: additive-site filtering (`alpha + beta`)
-- `mode="causal"`: alpha-only filtering plus reconstructed smoothing natural
-  parameters via `λ_t = λ̆_t + b_t` (code indexing)
+- `mode="causal"`: alpha-only filtering for `λ̆_t`, reconstructed smoothing
+  natural parameters `λ_t = λ̆_t + b_t` (with strictly future `b_t`, `b_{T-1} = 0`),
+  and predictive moments `moment_p` propagated in parallel from the reconstructed
+  smoothing posterior `moment[:-1]` so the ELBO KL pairs `π_t` with
+  `E_{π_{t-1}}[p(z_t | z_{t-1})]`. Both the filtering recursion and the
+  parallel prediction split the **same** base key into `T - 1` per-step keys
+  (`jax.random.split(key, T - 1)`), and step `t` consumes subkey `t` in both
+  paths. When transition propagation is stochastic (e.g. Monte Carlo via
+  `MVN(use_sigma_points=False)`), this unified pre-split key schedule reuses
+  the exact per-step propagation key consumed by filtering. This
+  common-random-number coupling makes zero-site causal `nature` and `moment`
+  outputs match `filter` exactly and `moment_p` match up to float32
+  `vmap`-vs-`scan` reduction roundoff, instead of injecting independent Monte
+  Carlo noise into the KL term; deterministic sigma points ignore keys, so
+  their predictions are unaffected.
 
 ### Practical Mode API
 
@@ -279,8 +366,8 @@ with shapes `(N, T, param_dim)`, `(N, T, param_dim)`, `(N, T, param_dim)`.
 `mode="nofilt"` bypasses the sequential filtering recursion. A user-defined
 encoder maps each observation to a latent point estimate. The framework wraps
 the estimate as a small-covariance approximation, computes dynamics predictions
-in parallel, and uses the same three-value forward contract as the filtering
-modes:
+in parallel using the same pre-split key schedule, and uses the same
+three-value forward contract as the filtering modes:
 
 ```python
 natural, moment, predictive_moment = model(t, y, u, c, key=key)
@@ -297,11 +384,14 @@ representations such as PCA or autoencoders, but the semantics are general.
 
 ```
 while not converged:
-    # Backward pass: encode observations
-    for t = T to 1:
+    # Backward pass: encode observations into strictly future sites
+    for t = 1 to T:
         α_t = NN(y_t)
-        β_t = S2S(β_{t+1}, α_t)
+    b_T = 0
+    for t = T-1 down to 1:
+        b_t = S2S(b_{t+1}, α_{t+1})   # b_t ↔ paper β_{t+1}, summarizes α_{t+1:T}
         k_t = a_t + b_t;  K_t = [A_t, B_t]
+    k_T = a_T;  K_T = [A_T, 0]
 
     # Forward pass: variational filtering (Algorithm 2)
     z_{1:T}, m_{1:T}, m̄_{1:T}, Υ_{1:T} = filter(k_{1:T}, K_{1:T})
