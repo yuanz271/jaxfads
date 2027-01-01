@@ -15,6 +15,8 @@ from jaxfads.observations import (
     _LIKELIHOODS,
     GLM,
     Gaussian,
+    _fa_weight,
+    _pairwise_sample_covariance,
     estimate_gaussian_obs_cov,
     quadratic_diag,
     register_likelihood,
@@ -398,6 +400,255 @@ def test_register_likelihood_enables_custom_glm_likelihood(monkeypatch):
     chex.assert_trees_all_close(ll, jnp.asarray(42.0))
 
 
+def test_fa_weight_pairwise_centered_covariance_matches_sample_covariance():
+    """Pairwise FA covariance must use each pair's overlap mean and count."""
+    y = jnp.array([
+        [0.0, 0.0],
+        [1.0, 1.0],
+        [100.0, jnp.nan],
+        [jnp.nan, 100.0],
+    ])
+    global_mean = jnp.array([101.0 / 3.0, 101.0 / 3.0])
+    C = _fa_weight(y - global_mean, latent_dim=2, obs_noise_var=0.0)
+    cov_est = C @ C.T
+    expected = jnp.array([
+        [3300.333333, 0.5],
+        [0.5, 3300.333333],
+    ])
+    chex.assert_trees_all_close(cov_est, expected, rtol=1e-4, atol=1e-2)
+
+
+@pytest.mark.parametrize("offset", [1e4, 1e5, 1e6])
+def test_pairwise_sample_covariance_stable_for_large_offsets(offset):
+    """Overlap covariance must be accurate without O(mean^2) cancellation."""
+    y = jnp.array(
+        [
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [offset, jnp.nan],
+            [jnp.nan, offset],
+        ],
+        dtype=jnp.float32,
+    )
+    valid = jnp.isfinite(y)
+    mean = jnp.sum(jnp.where(valid, y, 0.0), axis=0) / jnp.sum(valid, axis=0)
+    y_centered = jnp.where(valid, y - mean, jnp.nan)
+    cov = _pairwise_sample_covariance(y_centered)
+    chex.assert_trees_all_close(cov[0, 1], jnp.asarray(0.5), atol=1e-2)
+
+
+def test_fa_weight_clips_indefinite_pairwise_covariance():
+    """Uneven missingness can yield indefinite pairwise covariance; C stays finite."""
+    y = jnp.array([
+        [0.0, 0.0, jnp.nan],
+        [1.0, 1.0, jnp.nan],
+        [jnp.nan, 0.0, 0.0],
+        [jnp.nan, 1.0, 1.0],
+    ])
+    valid = jnp.isfinite(y)
+    mean = jnp.sum(jnp.where(valid, y, 0.0), axis=0) / jnp.sum(valid, axis=0)
+    y_centered = jnp.where(valid, y - mean, jnp.nan)
+    cov = _pairwise_sample_covariance(y_centered)
+    assert float(jnp.min(jnp.linalg.eigvalsh(cov))) < 0.0
+    C = _fa_weight(y_centered, latent_dim=2, obs_noise_var=0.0)
+    chex.assert_tree_all_finite(C)
+
+
+def test_fa_weight_pairwise_covariance_matches_complete_data_sample_cov():
+    """Complete data keep the standard sample covariance semantics."""
+    key = jrnd.key(70)
+    y = jrnd.normal(key, (16, 5, 4))
+    y_centered = y - jnp.mean(y, axis=(0, 1))
+    C = _fa_weight(y_centered, latent_dim=4, obs_noise_var=0.0)
+    y_flat = y_centered.reshape(-1, 4)
+    sample_cov = y_flat.T @ y_flat / (y_flat.shape[0] - 1)
+    chex.assert_trees_all_close(C @ C.T, sample_cov, rtol=1e-4, atol=1e-3)
+
+
+def test_estimate_gaussian_obs_cov_returns_support_and_rice_fallbacks():
+    """Estimator reports channel support and uses Rice when lag-2 is absent."""
+    y = jnp.array([
+        [
+            [0.0, 0.0, 0.0],
+            [jnp.nan, 2.0, 1.0],
+            [20.0, jnp.nan, 2.0],
+        ]
+    ])
+    r_est, supported = estimate_gaussian_obs_cov(y)
+    chex.assert_trees_all_equal(supported, jnp.array([False, True, True]))
+    # Channel 0 has no adjacent pair (only a lag-2 pair): unsupported.
+    # Channel 1 has one adjacent pair (diff 2) and no lag-2 pair: Rice = 2.
+    chex.assert_trees_all_close(r_est[1], jnp.asarray(2.0), atol=1e-5)
+    # Channel 2 has adjacent and lag-2 pairs: nugget path (floor 0.05 * 0.5).
+    chex.assert_trees_all_close(r_est[2], jnp.asarray(0.025), atol=1e-5)
+
+
+def test_estimate_gaussian_obs_cov_t2_returns_rice_first_difference():
+    """T == 2 returns the documented Rice estimate without min(var_y) clipping."""
+    y = jnp.array([[[0.0], [2.0]]])
+    r_est, supported = estimate_gaussian_obs_cov(y)
+    assert bool(supported[0])
+    chex.assert_trees_all_close(r_est, jnp.array([2.0]), atol=1e-6)
+
+
+def test_gaussian_initialize_retains_current_cov_on_unsupported_channels():
+    """Unsupported channels keep current covariance, not configured value."""
+    conf = _gaussian_conf(latent_dim=1, observation_dim=2)
+    conf.cov = [0.5, 0.5]
+    g = Gaussian(conf, jrnd.key(0)).with_cov(jnp.array([2.0, 3.0]))
+    y = jnp.array([[[0.0, 0.0], [jnp.nan, 1.0], [20.0, 2.0]]])
+    g_init = g.initialize(
+        jnp.zeros((1, 3)), y, jnp.zeros((1, 3, 0)), jnp.zeros((1, 3, 0))
+    )
+    cov = g_init.cov()
+    chex.assert_trees_all_close(cov[0], jnp.asarray(2.0), atol=1e-5)
+    assert float(cov[1]) < 3.0
+
+
+def test_gaussian_initialize_preserves_raw_free_parameter_when_unsupported():
+    """Unsupported channels preserve raw unconstrained parameters exactly."""
+    conf = _gaussian_conf(latent_dim=1, observation_dim=2)
+    conf.cov = [0.5, 0.5]
+    g = Gaussian(conf, jrnd.key(0))
+    raw = jnp.asarray([-100.0, -200.0])
+    g = eqx.tree_at(lambda leaf: leaf.unconstrained_cov, g, raw)
+    y = jnp.array([[[0.0, 0.0], [jnp.nan, 1.0], [20.0, 2.0]]])
+    g_init = g.initialize(
+        jnp.zeros((1, 3)), y, jnp.zeros((1, 3, 0)), jnp.zeros((1, 3, 0))
+    )
+    chex.assert_trees_all_close(g_init.unconstrained_cov[0], raw[0], atol=0.0, rtol=0.0)
+    assert float(g_init.unconstrained_cov[1]) != float(raw[1])
+
+
+def test_gaussian_noise_init_validation():
+    """Unknown noise_init values fail fast at observation construction."""
+    conf = _gaussian_conf(latent_dim=1, observation_dim=2)
+    conf.noise_init = "bogus"
+    with pytest.raises(ValueError, match="Unknown noise_init"):
+        Gaussian(conf, jrnd.key(0))
+
+
+@pytest.mark.parametrize("cov_value", [0.5, [0.5]])
+def test_gaussian_scalar_and_singleton_cov_broadcast_at_public_boundaries(
+    cov_value,
+):
+    """Scalar and length-1 cov broadcast; vector inputs are unchanged."""
+    conf = _gaussian_conf(latent_dim=1, observation_dim=3)
+    conf.cov = cov_value
+    g = Gaussian(conf, jrnd.key(0))
+    chex.assert_shape(g.unconstrained_cov, (3,))
+    chex.assert_trees_all_close(g.cov(), jnp.full((3,), 0.5), atol=1e-5)
+
+    update = 0.25 if isinstance(cov_value, float) else [0.25]
+    g_scalar_update = g.with_cov(update)
+    chex.assert_shape(g_scalar_update.unconstrained_cov, (3,))
+    chex.assert_trees_all_close(g_scalar_update.cov(), jnp.full((3,), 0.25), atol=1e-5)
+
+    g_array_update = g.with_cov(jnp.asarray([0.25]))
+    chex.assert_shape(g_array_update.unconstrained_cov, (3,))
+    chex.assert_trees_all_close(g_array_update.cov(), jnp.full((3,), 0.25), atol=1e-5)
+
+    vec = jnp.asarray([0.1, 0.2, 0.3])
+    g_vec = g.with_cov(vec)
+    chex.assert_trees_all_close(g_vec.cov(), vec, atol=1e-5)
+
+
+def test_gaussian_invalid_cov_length_raises_at_public_boundaries():
+    conf = _gaussian_conf(latent_dim=1, observation_dim=3)
+    conf.cov = [0.1, 0.2]
+    with pytest.raises(ValueError):
+        Gaussian(conf, jrnd.key(0))
+
+    conf.cov = [0.5, 0.5, 0.5]
+    g = Gaussian(conf, jrnd.key(0))
+    with pytest.raises(ValueError):
+        g.with_cov(jnp.asarray([0.1, 0.2]))
+
+
+@pytest.mark.parametrize("cov_value", [0.5, [0.5]])
+def test_gaussian_configured_broadcast_cov_stays_vector_after_initialize(
+    cov_value,
+):
+    conf = _gaussian_conf(latent_dim=1, observation_dim=3)
+    conf.cov = cov_value
+    conf.noise_init = "configured"
+    g = Gaussian(conf, jrnd.key(0))
+    y = jnp.zeros((2, 4, 3))
+    g_init = g.initialize(
+        jnp.broadcast_to(jnp.arange(4), (2, 4)),
+        y,
+        jnp.zeros((2, 4, 0)),
+        jnp.zeros((2, 4, 0)),
+    )
+    chex.assert_shape(g_init.unconstrained_cov, (3,))
+    chex.assert_trees_all_close(g_init.cov(), jnp.full((3,), 0.5), atol=1e-5)
+
+
+def test_gaussian_configured_initialize_restores_configured_cov():
+    """Configured policy resets drifted covariance back to obs_conf.cov."""
+    conf = _gaussian_conf(latent_dim=1, observation_dim=2)
+    conf.cov = [0.5, 1.5]
+    conf.noise_init = "configured"
+    g = Gaussian(conf, jrnd.key(0)).with_cov(jnp.array([3.0, 4.0]))
+    t = jnp.broadcast_to(jnp.arange(6), (4, 6))
+    y = jnp.zeros((4, 6, 2))
+    initialized = g.initialize(t, y, jnp.zeros((4, 6, 0)), jnp.zeros((4, 6, 0)))
+    chex.assert_trees_all_close(initialized.cov(), jnp.asarray([0.5, 1.5]), atol=1e-5)
+
+
+def test_gaussian_noise_init_modes_and_fa_readout_alignment():
+    """Configured vs estimated R select the likelihood covariance used by FA."""
+    key = jrnd.key(71)
+    n_trials, n_steps, obs_dim = 32, 60, 4
+    t_grid = jnp.arange(n_steps) * 0.05
+    phases = jrnd.uniform(key, (n_trials, 1), maxval=2.0 * jnp.pi)
+    z = jnp.sqrt(2.0) * jnp.stack(
+        [jnp.cos(t_grid[None, :] + phases), jnp.sin(t_grid[None, :] + phases)],
+        axis=-1,
+    )
+    C_true = jnp.array([[1.0, 0.0], [0.0, 1.0], [0.7, 0.7], [0.7, -0.7]])
+    r_true = jnp.array([0.25, 1.0, 2.0, 4.0])
+    noise = jrnd.normal(jrnd.key(72), (n_trials, n_steps, obs_dim)) * jnp.sqrt(r_true)
+    y = z @ C_true.T + noise
+    t = jnp.broadcast_to(jnp.arange(n_steps), (n_trials, n_steps))
+    u = jnp.zeros((n_trials, n_steps, 0))
+    c = jnp.zeros((n_trials, n_steps, 0))
+    bias = jnp.mean(y, axis=(0, 1))
+
+    # Default "estimate" mode: likelihood uses model-free R; FA aligns to it.
+    conf_est = _gaussian_conf(latent_dim=2, observation_dim=obs_dim)
+    conf_est.cov = [7.0] * obs_dim
+    glm_est = GLM(conf_est, jrnd.key(0)).initialize(t, y, u, c)
+    r_est = glm_est.likelihood.cov()
+    chex.assert_trees_all_close(r_est, r_true, rtol=0.2, atol=0.2)
+    expected_est = _fa_weight(y - bias, latent_dim=2, obs_noise_var=r_est)
+    chex.assert_trees_all_close(glm_est.readout.weight, expected_est, atol=1e-5)
+    stale_w = _fa_weight(y - bias, latent_dim=2, obs_noise_var=7.0)
+    assert float(jnp.max(jnp.abs(glm_est.readout.weight - stale_w))) > 1e-3
+
+    # "configured" mode: likelihood keeps configured R; FA aligns to it.
+    r_conf = jnp.array([3.0, 0.1, 5.0, 0.2])
+    conf_cfg = _gaussian_conf(latent_dim=2, observation_dim=obs_dim)
+    conf_cfg.cov = r_conf.tolist()
+    conf_cfg.noise_init = "configured"
+    glm_cfg = GLM(conf_cfg, jrnd.key(0)).initialize(t, y, u, c)
+    chex.assert_trees_all_close(glm_cfg.likelihood.cov(), r_conf, atol=1e-5)
+    expected_cfg = _fa_weight(y - bias, latent_dim=2, obs_noise_var=r_conf)
+    chex.assert_trees_all_close(glm_cfg.readout.weight, expected_cfg, atol=1e-5)
+
+    # Explicit readout_init_conf override still takes precedence.
+    conf_override = _gaussian_conf(latent_dim=2, observation_dim=obs_dim)
+    conf_override.cov = r_conf.tolist()
+    conf_override.noise_init = "configured"
+    conf_override.readout_init_conf = {"obs_noise_var": 2.5}
+    glm_override = GLM(conf_override, jrnd.key(0)).initialize(t, y, u, c)
+    chex.assert_trees_all_close(glm_override.likelihood.cov(), r_conf, atol=1e-5)
+    expected_override = _fa_weight(y - bias, latent_dim=2, obs_noise_var=2.5)
+    chex.assert_trees_all_close(
+        glm_override.readout.weight, expected_override, atol=1e-5
+    )
+
+
 def test_estimate_gaussian_obs_cov_recovers_heteroscedastic_noise():
     """Model-free lag-1/2 nugget recovers per-channel R on noisy oscillations."""
     key = jrnd.key(42)
@@ -413,8 +664,9 @@ def test_estimate_gaussian_obs_cov_recovers_heteroscedastic_noise():
     noise = jrnd.normal(jrnd.key(43), (n_trials, n_steps, obs_dim)) * jnp.sqrt(r_true)
     y = z @ C.T + noise
 
-    r_est = estimate_gaussian_obs_cov(y)
+    r_est, supported = estimate_gaussian_obs_cov(y)
     chex.assert_shape(r_est, (obs_dim,))
+    assert bool(jnp.all(supported))
     chex.assert_trees_all_close(r_est, r_true, rtol=0.1, atol=0.1)
 
     # Also verify Gaussian.initialize and GLM.initialize propagate model-free R
@@ -451,13 +703,14 @@ def test_gaussian_initialize_handles_missing_and_short_sequences():
     g1 = g.initialize(jnp.zeros((4, 1)), y1, jnp.zeros((4, 1, 0)), jnp.zeros((4, 1, 0)))
     chex.assert_trees_all_close(g1.cov(), g.cov())
 
-    # T == 2: Rice difference fallback
-    y2 = jrnd.normal(jrnd.key(2), (256, 2, obs_dim)) * 2.0
+    # T == 2: Rice difference estimator (unclipped second difference)
+    n_trials = 2048
+    y2 = jrnd.normal(jrnd.key(2), (n_trials, 2, obs_dim)) * 2.0
     g2 = g.initialize(
-        jnp.broadcast_to(jnp.arange(2), (256, 2)),
+        jnp.broadcast_to(jnp.arange(2), (n_trials, 2)),
         y2,
-        jnp.zeros((256, 2, 0)),
-        jnp.zeros((256, 2, 0)),
+        jnp.zeros((n_trials, 2, 0)),
+        jnp.zeros((n_trials, 2, 0)),
     )
     chex.assert_trees_all_close(g2.cov(), jnp.full((obs_dim,), 4.0), rtol=0.2)
 

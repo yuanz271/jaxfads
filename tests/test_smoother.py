@@ -46,6 +46,68 @@ def test_constructor(tmp_path):
     assert eqx.tree_equal(model, loaded_model)
 
 
+def test_noise_init_configured_survives_save_load_roundtrip(tmp_path):
+    """Configured Gaussian noise policy and covariance survive save/load/initialize."""
+    configured_cov = jnp.asarray([0.25, 0.5, 1.0, 2.0])
+    conf = make_model_conf(
+        observation_dim=4,
+        state_dim=2,
+        mc_size=2,
+        likelihood="Gaussian",
+        obs_cov=configured_cov.tolist(),
+        obs_conf={"noise_init": "configured"},
+    )
+    model = XFADS(conf, jr.key(0))
+    path = tmp_path / "configured_noise_model.zip"
+    XFADS.save(model, path)
+    loaded = XFADS.load(path)
+
+    assert loaded.observation.likelihood.conf.noise_init == "configured"
+    chex.assert_trees_all_close(
+        loaded.observation.likelihood.cov(), configured_cov, atol=1e-5
+    )
+
+    data = make_sample_data(
+        n_trials=8,
+        n_steps=6,
+        observation_dim=4,
+        likelihood="Gaussian",
+        seed=5,
+    )
+    # Simulate a trained/loaded checkpoint whose R has drifted from conf.cov.
+    loaded = eqx.tree_at(
+        lambda m: m.observation.likelihood,
+        loaded,
+        loaded.observation.likelihood.with_cov(jnp.full((4,), 9.0)),
+    )
+    reinitialized = loaded.initialize(*data)
+    assert reinitialized.observation.likelihood.conf.noise_init == "configured"
+    chex.assert_trees_all_close(
+        reinitialized.observation.likelihood.cov(), configured_cov, atol=1e-5
+    )
+
+
+def test_scalar_gaussian_cov_save_load_roundtrip(tmp_path):
+    """Scalar configured Gaussian cov serializes as a per-channel vector."""
+    conf = make_model_conf(
+        observation_dim=3,
+        state_dim=2,
+        mc_size=2,
+        likelihood="Gaussian",
+        obs_conf={"cov": 0.5, "noise_init": "configured"},
+    )
+    conf.obs_conf.cov = 0.5
+    model = XFADS(conf, jr.key(0))
+    chex.assert_shape(model.observation.likelihood.unconstrained_cov, (3,))
+    path = tmp_path / "scalar_cov_model.zip"
+    XFADS.save(model, path)
+    loaded = XFADS.load(path)
+    chex.assert_shape(loaded.observation.likelihood.unconstrained_cov, (3,))
+    chex.assert_trees_all_close(
+        loaded.observation.likelihood.cov(), jnp.full((3,), 0.5), atol=1e-5
+    )
+
+
 def test_top_level_dims_override_subconfig_dims():
     """Top-level state/observation dims must override any sub-config values."""
     y_size, z_size, u_size, n_steps = 5, 3, 2, 7
@@ -181,8 +243,12 @@ def test_trailing_nan_suffix_matches_truncated_prefix_and_pure_forecast(mode):
         model_f = XFADS(conf_f, jr.key(0)).initialize(t_full, y_full, u_full, c_full)
         nat_f, mom_f, _ = model_f(t_full, y_nan, u_full, c_full, key=jr.key(11))
         # Last observed step t_obs - 1 and entire forecast tail match filter
-        chex.assert_trees_all_close(nat_nan[:, t_obs - 1 :], nat_f[:, t_obs - 1 :], atol=1e-5)
-        chex.assert_trees_all_close(mom_nan[:, t_obs - 1 :], mom_f[:, t_obs - 1 :], atol=1e-5)
+        chex.assert_trees_all_close(
+            nat_nan[:, t_obs - 1 :], nat_f[:, t_obs - 1 :], atol=1e-5
+        )
+        chex.assert_trees_all_close(
+            mom_nan[:, t_obs - 1 :], mom_f[:, t_obs - 1 :], atol=1e-5
+        )
 
 
 @pytest.mark.parametrize("mode", ["smooth", "causal"])

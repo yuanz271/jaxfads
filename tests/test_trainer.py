@@ -85,6 +85,48 @@ def gaussian_sample_data():
     )
 
 
+@pytest.mark.parametrize("cov_value", [0.5, [0.5]])
+def test_broadcast_gaussian_cov_shape_consistent_during_training(cov_value):
+    """Scalar/singleton cov stays per-channel through init and M-step training."""
+    obs_dim = 3
+    conf = make_model_conf(
+        observation_dim=obs_dim,
+        state_dim=2,
+        likelihood="Gaussian",
+        obs_cov=0.5,
+        obs_conf={"noise_init": "configured"},
+        mc_size=2,
+    )
+    conf.obs_conf.cov = cov_value
+    data = make_sample_data(
+        n_trials=device_batch_size(2),
+        n_steps=4,
+        observation_dim=obs_dim,
+        likelihood="Gaussian",
+        seed=3,
+    )
+    model = XFADS(conf, jrnd.key(0))
+    chex.assert_shape(model.observation.likelihood.unconstrained_cov, (obs_dim,))
+    chex.assert_trees_all_close(
+        model.observation.likelihood.cov(), jnp.full((obs_dim,), 0.5), atol=1e-5
+    )
+    model = model.initialize(*data)
+    chex.assert_shape(model.observation.likelihood.unconstrained_cov, (obs_dim,))
+    chex.assert_trees_all_close(
+        model.observation.likelihood.cov(), jnp.full((obs_dim,), 0.5), atol=1e-5
+    )
+    trainer_conf = OmegaConf.create({
+        "max_epoch": 1,
+        "learning_rate": 1e-3,
+        "batch_size": device_batch_size(2),
+        "seed": 0,
+        "model_transformations": [{"name": "gaussian_observation"}],
+    })
+    trained = train(model, data, conf=trainer_conf)
+    chex.assert_shape(trained.observation.likelihood.unconstrained_cov, (obs_dim,))
+    chex.assert_shape(trained.observation.likelihood.cov(), (obs_dim,))
+
+
 def test_q_config_initialization_precedes_optimizer_init(
     gaussian_model_conf, trainer_config, gaussian_sample_data
 ):

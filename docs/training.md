@@ -332,7 +332,7 @@ $$
 
 **Derivation.**
 
-1. *Rice first-difference estimator ($T = 2$ fallback and lower-bound scale):*
+1. *Rice first-difference estimator ($T = 2$ and no-lag-2 fallback):*
 
    $$
    R_d^{\text{diff}}
@@ -340,6 +340,8 @@ $$
    = R_d + \big(\gamma_d(0) - \gamma_d(1)\big).
    $$
 
+   This is returned directly when $T = 2$ or when no lag-2 pairs are
+   available; it is not clipped to $\widehat{\operatorname{Var}}(y_d)$.
    The bias $\gamma_d(0) - \gamma_d(1)$ is non-negative and of order
    $O(\Delta t)$ for diffusions ($\gamma(k) = \sigma_s^2 e^{-\lambda k\Delta t}$)
    or $O(\Delta t^2)$ for $C^2$ flows ($\gamma(k) = \sigma_s^2(1 - \tfrac{1}{2}\omega^2 k^2\Delta t^2) + O(\Delta t^4)$).
@@ -364,52 +366,68 @@ $$
    leaving only an $O(\Delta t^2)$ error while the $0.05\,R_d^{\text{diff}}$
    floor prevents underflow when $R_d \ll \sigma_s^2\omega^2\Delta t^2$.
 
-All empirical moments are accumulated over finite entries/pairs (`jnp.isfinite`),
-leaving $R_d$ unchanged at its configured value when $T < 2$ or when a channel
-has fewer than two finite observations. Calling `model.initialize(*data)`
-reaches `GLM.initialize`, which first calls `Gaussian.initialize` to set the
-likelihood covariance and then runs the configured readout initializer. The
-default `"fa"` initializer subtracts the resulting per-channel
-$\operatorname{diag}(\hat R)$ from the sample covariance
-($\operatorname{Cov}_{\text{signal}} = \operatorname{Cov}(y) - \operatorname{diag}(\hat R)$)
-unless `obs_conf.readout_init_conf.obs_noise_var` is explicitly set. To keep
-this model-free $R$ fixed throughout training, omit `gaussian_observation`
-from `model_transformations` and add
-`"observation.likelihood.unconstrained_cov"` to `freeze_paths`.
+All empirical moments are accumulated over finite entries/pairs
+(`jnp.isfinite`). `estimate_gaussian_obs_cov(y)` returns both the variance
+estimate and a per-channel `supported` mask: a channel is supported only when
+it has at least one finite adjacent pair. Missing-lag-2 channels with adjacent
+pairs use the Rice fallback above; channels with no adjacent pairs (including
+$T < 2$, isolated observations, or only lag-2 pairs) are unsupported and
+`Gaussian.initialize` retains their current covariance (the configured
+`obs_conf.cov` value on a fresh model) rather than substituting a variance
+fallback. Their raw `unconstrained_cov` parameters are left untouched.
+
+**Initialization policy (`obs_conf.noise_init`).** `obs_conf.cov` may be a
+scalar or length-1 value (broadcast to all channels) or a per-channel vector;
+invalid lengths raise at Gaussian construction and `Gaussian.with_cov`. The
+Gaussian likelihood exposes an explicit initialization policy:
+
+- `"estimate"` (default): `Gaussian.initialize` runs the model-free estimator
+  on supported channels and keeps the current covariance (configured on a
+  fresh model) on unsupported channels.
+- `"configured"`: `Gaussian.initialize` sets the covariance to
+  `obs_conf.cov`, bypassing the model-free estimator entirely.
+
+Any other value raises `ValueError` when the `Gaussian` likelihood is
+constructed. Calling `model.initialize(*data)` reaches `GLM.initialize`, which
+first calls the likelihood initializer (`Gaussian.initialize`) to resolve $R$
+according to `noise_init`, and then runs the configured readout initializer.
+The default `"fa"` initializer uses the resulting likelihood covariance by
+default, subtracting its diagonal from the pairwise sample covariance
+($\operatorname{Cov}_{\text{signal}} = \operatorname{Cov}(y) - \operatorname{diag}(R)$, with pairwise overlap
+means/counts under missingness; pairwise-deletion covariance can be indefinite,
+and negative eigenvalues are clipped to zero when forming the FA loading
+matrix), unless
+`obs_conf.readout_init_conf.obs_noise_var` explicitly overrides the subtracted
+noise variance for that loading estimate. Thus `noise_init="configured"`
+aligns both the Gaussian likelihood and the FA readout to the configured $R$
+without manual parameter surgery.
 
 `obs_conf.readout_init_conf.obs_noise_var` is **not** the Gaussian likelihood
 covariance. It only sets the noise variance subtracted during `"fa"` readout
-initialization (overriding the resolved likelihood covariance for that
-loading estimate); it does not set $R$. The Gaussian likelihood covariance is
-initialized by `Gaussian.initialize` from the model-free estimator (falling
-back to `obs_conf.cov` on channels with insufficient data or when $T < 2$). To
-set an explicit likelihood covariance after initialization, use the public
-`Gaussian.with_cov` method and install it on the model:
+initialization; it does not set $R$.
 
-```python
-import equinox as eqx
-
-model = eqx.tree_at(
-    lambda m: m.observation.likelihood,
-    model,
-    model.observation.likelihood.with_cov(r),
-)
-```
-
-Then omit `gaussian_observation` and freeze
-`"observation.likelihood.unconstrained_cov"` as above. With
-`gaussian_observation` enabled, each training step instead overwrites $R$
-with the closed-form M-step in the previous section.
+**Lifecycle and training freezes.** `noise_init` controls only
+`model.initialize`. The default trainer configuration includes
+`{"name": "gaussian_observation"}`, which runs the closed-form M-step after
+each optimizer update and overwrites
+`observation.likelihood.unconstrained_cov`; it also declares that path frozen
+from the optimizer. Therefore, to keep the initialized or configured $R$ fixed
+throughout training, omit `gaussian_observation` from
+`model_transformations` and explicitly add
+`"observation.likelihood.unconstrained_cov"` to `freeze_paths` (otherwise the
+optimizer may update it by gradients). With `gaussian_observation` enabled,
+each training step overwrites $R$ with the M-step in the previous section
+regardless of the `noise_init` policy.
 
 **Caveats.** The estimator assumes temporally white measurement noise, a
 slowly varying mean, and sufficiently fine sampling ($\omega\Delta t \ll 1$).
 Temporally correlated sensor noise appears in $\hat\gamma_{y,d}(1), \hat\gamma_{y,d}(2)$
 and is attributed to signal rather than $R$, while abrupt step jumps in a
-time-varying mean (`n_steps > 0`) are attributed to $R$. In those cases, set
-the Gaussian likelihood covariance explicitly via `Gaussian.with_cov` (and
-freeze it if it should not be updated), and optionally pass
-`readout_init_conf.obs_noise_var` to control the noise subtracted by the FA
-readout initializer.
+time-varying mean (`n_steps > 0`) are attributed to $R$. In those cases, use
+`obs_conf.noise_init="configured"` to retain the configured covariance (or
+install one explicitly via `Gaussian.with_cov`), freeze it if it should not
+be updated, and optionally pass `readout_init_conf.obs_noise_var` to control
+the noise subtracted by the FA readout initializer.
 
 ### MVN process-noise update
 

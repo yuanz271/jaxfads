@@ -21,6 +21,7 @@ from .distributions.mvn import MVN
 from .nn import StationaryLinear, VariantBiasLinear
 
 _MAX_LOGRATE = 7.0
+_NOISE_INIT_MODES = frozenset({"estimate", "configured"})
 
 
 def quadratic_diag(C: Array, cov_z: Array) -> Array:
@@ -117,23 +118,31 @@ def _init_bias(y: Array, n_steps: int) -> Array:
     return grand_mean
 
 
-def estimate_gaussian_obs_cov(y: Array) -> Array:
+def estimate_gaussian_obs_cov(y: Array) -> tuple[Array, Array]:
     """Estimate diagonal Gaussian observation noise variance directly from data.
 
     Uses a model-free lag-1/2 autocovariance nugget estimator for ``T >= 3``
     (extrapolating signal autocovariance linearly from lags 1 and 2 back to lag
-    0) and the Rice first-difference estimator for ``T == 2``, handling
-    non-finite missing entries via masking.
+    0), falling back to the Rice first-difference estimator when lag-2 pairs
+    are unavailable. For ``T == 2`` it returns the Rice first-difference
+    estimator directly. Non-finite missing entries are handled via masking.
 
     Parameters
     ----------
     y : Array, shape (N, T, obs_dim)
-        Observation sequences with ``T >= 2``.
+        Observation sequences.
 
     Returns
     -------
-    Array, shape (obs_dim,)
-        Estimated per-channel observation noise variances.
+    r_est : Array, shape (obs_dim,)
+        Estimated per-channel observation noise variances. Entries for
+        unsupported channels are not guaranteed to be meaningful and must be
+        ignored by callers.
+    supported : Array, shape (obs_dim,), dtype bool
+        Per-channel validity mask indicating whether at least one finite
+        adjacent pair was available (the minimum requirement for the
+        estimator). Channels with ``supported == False`` have no valid
+        estimate and should retain their current variance.
     """
     valid = jnp.isfinite(y)
     y_safe = jnp.where(valid, y, 0.0)
@@ -143,6 +152,7 @@ def estimate_gaussian_obs_cov(y: Array) -> Array:
 
     v1 = valid[:, :-1, :] & valid[:, 1:, :]
     r_diff, c1 = _masked_mean(0.5 * (y_safe[:, 1:, :] - y_safe[:, :-1, :]) ** 2, v1)
+    supported = c1 > 0
 
     if y.shape[1] >= 3:
         g1, _ = _masked_mean(yc[:, :-1, :] * yc[:, 1:, :], v1)
@@ -150,11 +160,52 @@ def estimate_gaussian_obs_cov(y: Array) -> Array:
         g2, c2 = _masked_mean(yc[:, :-2, :] * yc[:, 2:, :], v2)
         sig_var = jnp.maximum(2.0 * g1 - g2, 0.0)
         r_nugget = jnp.clip(var_y - sig_var, 0.05 * r_diff, var_y)
-        r_est = jnp.where(c2 > 0, r_nugget, jnp.minimum(r_diff, var_y))
+        r_est = jnp.where(c2 > 0, r_nugget, r_diff)
     else:
-        r_est = jnp.minimum(r_diff, var_y)
+        r_est = r_diff
 
-    return jnp.where(c1 > 0, r_est, var_y)
+    return r_est, supported
+
+
+def _pairwise_sample_covariance(y_centered: Array) -> Array:
+    """Pairwise-deletion sample covariance with overlap-specific means.
+
+    Non-finite entries are treated as missing. Each pair of channels is
+    centred by the mean over its finite overlap, and centered residual
+    products are accumulated directly via a row-wise scan. This avoids
+    subtracting large ``O(mean^2)`` second-moment terms and keeps extra
+    memory at ``O(obs_dim^2)``.
+
+    Pairwise deletion can produce an indefinite covariance matrix under
+    uneven missingness; callers should handle negative eigenvalues.
+    """
+    y_flat = y_centered.reshape(-1, y_centered.shape[-1])
+    valid = jnp.isfinite(y_flat)
+    y_safe = jnp.where(valid, y_flat, 0.0)
+    v = valid.astype(y_safe.dtype)
+    pair_counts = v.T @ v
+    # Pair-specific overlap means, indexed as mean_i[i, j] = mean of channel i
+    # over rows where both i and j are finite, and mean_j = mean_i.T.
+    overlap_sum_y = y_safe.T @ v
+    safe_counts = jnp.maximum(pair_counts, 1.0)
+    mean_i = overlap_sum_y / safe_counts
+    mean_j = overlap_sum_y.T / safe_counts
+
+    def _accumulate(acc, row):
+        y_row, valid_row = row
+        residual_i = y_row[:, None] - mean_i
+        residual_j = y_row[None, :] - mean_j
+        pair_valid = valid_row[:, None] & valid_row[None, :]
+        return acc + jnp.where(pair_valid, residual_i * residual_j, 0.0), None
+
+    centered_cross, _ = jax.lax.scan(
+        _accumulate, jnp.zeros_like(mean_i), (y_safe, valid)
+    )
+    return jnp.where(
+        pair_counts > 1,
+        centered_cross / jnp.maximum(pair_counts - 1.0, 1.0),
+        0.0,
+    )
 
 
 def _fa_weight(
@@ -162,8 +213,10 @@ def _fa_weight(
 ) -> Array:
     """Estimate Factor Analysis loading matrix from centred data.
 
-    Non-finite entries in ``y_centered`` are treated as missing and excluded
-    via pairwise sample covariance.
+    Non-finite entries in ``y_centered`` are treated as missing. The sample
+    covariance is estimated pairwise: each entry uses the finite overlap of
+    its two channels, with its own overlap mean and count, so uneven missingness
+    does not leak global centring into the covariance.
 
     Parameters
     ----------
@@ -184,17 +237,12 @@ def _fa_weight(
     y_flat = y_centered.reshape(-1, y_centered.shape[-1])
     valid = jnp.isfinite(y_flat)
     y_safe = jnp.where(valid, y_flat, 0.0)
-    v = valid.astype(y_safe.dtype)
-    pair_counts = v.T @ v
-    cov_y = jnp.where(
-        pair_counts > 1,
-        (y_safe.T @ y_safe) / jnp.maximum(pair_counts - 1, 1),
-        0.0,
-    )
+    cov_y = _pairwise_sample_covariance(y_centered)
+    counts = jnp.sum(valid, axis=0)
     noise_arr = jnp.broadcast_to(
         jnp.asarray(obs_noise_var, dtype=cov_y.dtype), (cov_y.shape[0],)
     )
-    noise_diag = jnp.where(jnp.diag(pair_counts) > 1, noise_arr, 0.0)
+    noise_diag = jnp.where(counts > 1, noise_arr, 0.0)
     cov_signal = cov_y.at[jnp.diag_indices(cov_y.shape[0])].add(-noise_diag)
 
     eigvals, eigvecs = jnp.linalg.eigh(cov_signal)
@@ -729,7 +777,10 @@ class Gaussian(eqx.Module, strict=True):
     conf : DictConfig
         Configuration containing:
         - observation_dim: Number of observed continuous variables
-        - cov: Initial observation noise variance (scalar or vector)
+        - cov: Initial observation noise variance (scalar or length-1 array
+          broadcast to ``observation_dim``, or per-channel vector)
+        - noise_init: ``"estimate"`` (default, model-free data estimate) or
+          ``"configured"`` (retain ``cov``)
     key : Array
         Random key for parameter initialization (unused).
 
@@ -756,9 +807,18 @@ class Gaussian(eqx.Module, strict=True):
     def _cov_to_free(cov: Array) -> Array:
         return unconstrain_positive(jnp.maximum(cov - _MIN_VARIANCE, _EPS))
 
+    def _broadcast_cov(self, cov: Array) -> Array:
+        return jnp.broadcast_to(jnp.asarray(cov), (self.conf.observation_dim,))
+
     def __init__(self, conf, key):  # pyright: ignore[reportMissingSuperCall]
         self.conf = conf
-        cov = jnp.array(conf.get("cov", jnp.ones(conf.observation_dim)))
+        noise_init = conf.get("noise_init", "estimate")
+        if noise_init not in _NOISE_INIT_MODES:
+            raise ValueError(
+                f"Unknown noise_init '{noise_init}'. Expected one of "
+                f"{sorted(_NOISE_INIT_MODES)}."
+            )
+        cov = self._broadcast_cov(conf.get("cov", jnp.ones(conf.observation_dim)))
         self.unconstrained_cov = self._cov_to_free(cov)
 
     @staticmethod
@@ -786,24 +846,35 @@ class Gaussian(eqx.Module, strict=True):
 
     def with_cov(self, cov: Array) -> "Gaussian":
         """Return a copy with diagonal observation variance set to ``cov``."""
+        cov = self._broadcast_cov(cov)
         return eqx.tree_at(
             lambda leaf: leaf.unconstrained_cov, self, self._cov_to_free(cov)
         )
 
     def initialize(self, t: Array, y: Array, u: Array, c: Array) -> "Gaussian":
-        """Initialize diagonal observation noise via model-free lag-1/2 nugget.
+        """Initialize diagonal observation noise from data or configuration.
 
-        Leaves ``unconstrained_cov`` unchanged when ``y`` has fewer than 2 time
-        steps or when a channel has fewer than two finite observations, since
-        no variance or lag covariance can be estimated from a single sample.
+        Controlled by ``obs_conf.noise_init``:
+
+        - ``"estimate"`` (default): uses the model-free lag-1/2 nugget
+          estimator (Rice first-difference fallback) on channels with at least
+          one finite adjacent pair. Channels with no adjacent pairs retain
+          their current covariance, leaving the raw free parameters untouched
+          (this is the configured value on a fresh model).
+        - ``"configured"``: resets the covariance to ``obs_conf.cov``.
         """
         del t, u, c
+        if self.conf.get("noise_init", "estimate") == "configured":
+            configured_cov = jnp.array(
+                self.conf.get("cov", jnp.ones(self.conf.observation_dim))
+            )
+            return self.with_cov(configured_cov)
         if y.shape[1] < 2:
             return self
-        has_enough = jnp.sum(jnp.isfinite(y), axis=(0, 1)) > 1
-        r_est = estimate_gaussian_obs_cov(y)
-        r_new = jnp.where(has_enough, r_est, self.cov())
-        return self.with_cov(r_new)
+        r_est, supported = estimate_gaussian_obs_cov(y)
+        free_est = self._cov_to_free(r_est)
+        free_new = jnp.where(supported, free_est, self.unconstrained_cov)
+        return eqx.tree_at(lambda leaf: leaf.unconstrained_cov, self, free_new)
 
     def cov(self):
         """
