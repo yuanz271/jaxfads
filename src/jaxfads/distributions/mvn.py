@@ -219,7 +219,9 @@ class MVN(Approx):
 
     def __eq__(self, other: object) -> bool:
         return (
-            type(self) is type(other) and self._identity_key() == other._identity_key()
+            isinstance(other, MVN)
+            and type(self) is type(other)
+            and self._identity_key() == other._identity_key()
         )
 
     def __hash__(self) -> int:
