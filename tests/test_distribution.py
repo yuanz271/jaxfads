@@ -1,4 +1,5 @@
 import chex
+import jax
 import pytest
 import tensorflow_probability.substrates.jax.distributions as tfp
 from jax import numpy as jnp
@@ -26,21 +27,36 @@ def _random_cov(key, dim: int, rank: int):
     return _random_pd(key, dim) if rank > 0 else _random_diag_pd(key, dim)
 
 
-def _cancelled_full_moment():
-    mvn = MVN(dim=3, rank=3)
-    mean = jnp.array([37.3, -181.7, 243.1], dtype=jnp.float32)
-    cov = (
-        jnp.array(
-            [
-                [1.0, 0.9, 0.8],
-                [0.9, 1.0, 0.85],
-                [0.8, 0.85, 1.0],
-            ],
-            dtype=jnp.float32,
-        )
-        * 1e-3
-    )
-    return mvn, mean, cov, mvn.pack(mean, cov)
+_FIXED_JITTER_COVARIANCE_CASES = [
+    # Zero covariance has entries O(_EPS), so a 1e-9 tolerance can distinguish
+    # the second _EPS jitter from a single one.
+    pytest.param(jnp.zeros((2, 2), dtype=jnp.float32), 1e-9, id="zero"),
+    # Order-one covariances use a float32-scale tolerance; 1e-9 is below their
+    # float32 ulp and covariance reconstruction errors are O(_EPS).
+    pytest.param(
+        jnp.outer(
+            jnp.array([1.0, -0.5], dtype=jnp.float32),
+            jnp.array([1.0, -0.5], dtype=jnp.float32),
+        ),
+        1e-6,
+        id="singular_rank1",
+    ),
+    pytest.param(
+        jnp.array([[1.0, 1.0 - 5e-4], [1.0 - 5e-4, 1.0]], dtype=jnp.float32),
+        1e-6,
+        id="mildly_near_singular",
+    ),
+]
+
+
+def _zero_mean_full_moment(mvn, cov):
+    mean = jnp.zeros(cov.shape[0], dtype=cov.dtype)
+    return mvn.pack(mean, cov)
+
+
+def _expected_effective_covariance(mvn, moment):
+    _, unpacked = mvn.unpack(moment)
+    return unpacked + _EPS * jnp.eye(unpacked.shape[0], dtype=unpacked.dtype)
 
 
 @pytest.mark.parametrize("dim,rank", [(1, 1), (1, 0), (4, 4), (4, 0)])
@@ -299,44 +315,79 @@ def test_mvn_layout_properties(rank, expected_full, expected_diag):
     assert mvn.free_from_kw(scale=1.0).dtype == jnp.result_type(1.0)
 
 
-def test_mvn_full_cholesky_stabilized_under_float32_cancellation():
-    """Full MVN Cholesky paths stay finite when unpack cancels to non-PSD."""
-    mvn, mean, _, moment = _cancelled_full_moment()
+@pytest.mark.parametrize("cov,cov_atol", _FIXED_JITTER_COVARIANCE_CASES)
+def test_mvn_full_sigma_points_apply_fixed_eps_jitter(cov, cov_atol):
+    """Full MVN sigma points use the fixed second _EPS jitter covariance."""
+    mvn = MVN(dim=cov.shape[0], rank=cov.shape[0])
+    moment = _zero_mean_full_moment(mvn, cov)
+    expected = _expected_effective_covariance(mvn, moment)
 
     points, weights = mvn.transition_points(jrnd.key(0), moment, mc_size=4)
+    points_again, _ = mvn.transition_points(jrnd.key(1), moment, mc_size=4)
     chex.assert_tree_all_finite(points)
-    chex.assert_trees_all_close(
-        jnp.sum(weights[:, None] * points, axis=0), mean, atol=1e-4
-    )
-    centered = points - mean
-    emp_cov = jnp.einsum("k,ki,kj->ij", weights, centered, centered)
-    assert float(jnp.min(jnp.linalg.eigvalsh(emp_cov))) >= -1e-6
+    chex.assert_trees_all_close(points, points_again, atol=0.0, rtol=0.0)
+
+    emp_cov = jnp.einsum("k,ki,kj->ij", weights, points, points)
+    chex.assert_trees_all_close(emp_cov, expected, atol=cov_atol, rtol=0.0)
+
+    grad = jax.grad(
+        lambda m: jnp.sum(mvn.transition_points(jrnd.key(0), m, mc_size=4)[0] ** 2)
+    )(moment)
+    chex.assert_tree_all_finite(grad)
+
+
+@pytest.mark.parametrize("cov,cov_atol", _FIXED_JITTER_COVARIANCE_CASES)
+def test_mvn_full_moment_to_canon_applies_fixed_eps_jitter(cov, cov_atol):
+    """Full MVN moment_to_canon Cholesky uses the fixed second _EPS jitter."""
+    mvn = MVN(dim=cov.shape[0], rank=cov.shape[0])
+    moment = _zero_mean_full_moment(mvn, cov)
+    expected = _expected_effective_covariance(mvn, moment)
 
     canon = mvn.moment_to_canon(moment)
+    canon_again = mvn.moment_to_canon(moment)
     chex.assert_tree_all_finite(canon.chol)
+    chex.assert_trees_all_close(canon.chol, canon_again.chol, atol=0.0, rtol=0.0)
+
+    recovered = canon.chol @ canon.chol.T
+    chex.assert_trees_all_close(recovered, expected, atol=cov_atol, rtol=0.0)
+
+    grad = jax.grad(lambda m: jnp.sum(mvn.moment_to_canon(m).chol))(moment)
+    chex.assert_tree_all_finite(grad)
 
 
-def test_mvn_full_kl_stabilized_under_float32_cancellation():
-    """Full MVN KL uses stabilized Cholesky and stays finite under cancellation."""
-    mvn, mean, cov, moment = _cancelled_full_moment()
+@pytest.mark.parametrize("cov,cov_atol", _FIXED_JITTER_COVARIANCE_CASES)
+def test_mvn_full_sampling_and_kl_apply_fixed_eps_jitter(cov, cov_atol):
+    """Full MVN sampling/KL use the fixed second _EPS jitter consistently."""
+    dim = cov.shape[0]
+    mvn = MVN(dim=dim, rank=dim)
+    moment = _zero_mean_full_moment(mvn, cov)
+    expected = _expected_effective_covariance(mvn, moment)
 
-    self_kl = mvn.kl(moment, moment)
-    assert bool(jnp.isfinite(self_kl))
-    assert abs(float(self_kl)) < 1e-4
-
-    other = mvn.pack(mean + jnp.array([1.0, -2.0, 0.5], dtype=jnp.float32), cov)
-    cross_kl = mvn.kl(moment, other)
-    assert bool(jnp.isfinite(cross_kl))
-    assert float(cross_kl) >= -1e-5
-
-
-def test_mvn_full_mc_sampling_stabilized_under_float32_cancellation():
-    """Full MVN Monte Carlo sampling uses the stabilized Cholesky factor."""
-    mvn, _, _, moment = _cancelled_full_moment()
+    dist = mvn._tfd_dist_from_moment(moment)
+    chex.assert_trees_all_close(dist.covariance(), expected, atol=cov_atol, rtol=0.0)
 
     samples = mvn.sample_by_moment(jrnd.key(0), moment, mc_size=8)
-    chex.assert_shape(samples, (8, 3))
+    samples_again = mvn.sample_by_moment(jrnd.key(0), moment, mc_size=8)
+    chex.assert_shape(samples, (8, dim))
     chex.assert_tree_all_finite(samples)
+    chex.assert_trees_all_close(samples, samples_again, atol=0.0, rtol=0.0)
+
+    delta = jnp.array([5e-4, -5e-4], dtype=cov.dtype)
+    other = mvn.pack(delta, cov)
+    other_expected = _expected_effective_covariance(mvn, other)
+    expected_kl = tfp.kl_divergence(
+        tfp.MultivariateNormalFullCovariance(jnp.zeros(dim, dtype=cov.dtype), expected),
+        tfp.MultivariateNormalFullCovariance(delta, other_expected),
+        allow_nan_stats=False,
+    )
+    kl = mvn.kl(moment, other)
+    chex.assert_trees_all_close(kl, expected_kl, atol=1e-5, rtol=0.0)
+
+    kl_grad = jax.grad(lambda m: mvn.kl(m, other))(moment)
+    sample_grad = jax.grad(
+        lambda m: jnp.sum(mvn.sample_by_moment(jrnd.key(1), m, mc_size=4))
+    )(moment)
+    chex.assert_tree_all_finite((kl_grad, sample_grad))
 
 
 def test_mvn_natural_to_moment_consistent_damped_solve():

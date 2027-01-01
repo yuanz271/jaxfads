@@ -119,26 +119,22 @@ def _damping_inv(a: Array, damping: float = _EPS) -> Array:
 
 
 def _stabilized_full_cholesky(cov: Array) -> Array:
-    """Cholesky of a full MVN covariance with minimal scale-aware jitter.
+    """Cholesky of a full MVN covariance with fixed ``_EPS`` diagonal jitter.
 
     ``unpack`` already adds ``_EPS * I`` to the reconstructed covariance.
-    That absolute floor cannot overcome float32 cancellation when
-    ``E[z zᵀ] - m mᵀ`` loses low-order bits (``||m||² >> cov``) or when a
-    near-singular covariance acquires small negative round-off eigenvalues.
-    We add the smallest diagonal jitter needed to lift the smallest eigenvalue
-    to at least ``_EPS * dim * sum_i |cov_ii|`` (the natural float32
-    perturbation scale of the covariance). Well-conditioned covariances need
-    no extra jitter and are left unchanged; the ``_EPS`` floor already added
-    by ``unpack`` is not duplicated. The jitter cannot recover covariance bits
-    already lost in the packed moment; it only keeps the Cholesky finite.
+    Full-covariance Cholesky paths (sigma points, canonical conversion, KL,
+    and Monte Carlo sampling) add a second fixed ``_EPS * I`` here to improve
+    conditioning before ``jnp.linalg.cholesky``. The jitter is cheap and
+    scale-independent; there is no eigenvalue-based adaptive floor. It can
+    help zero or mildly near-singular finite covariances at moderate scales,
+    but it may round away at large covariance scales or be insufficient: severe
+    float32 cancellation (e.g. ``||m||² >> cov`` leaves the unpacked covariance
+    with a negative eigenvalue of magnitude greater than ``_EPS``) or remaining
+    indefiniteness can still produce non-finite factors.
     """
     dim = cov.shape[-1]
-    diag_scale = jnp.sum(jnp.abs(jnp.diag(cov)))
-    eig_floor = _EPS * dim * diag_scale
-    min_eigenvalue = jnp.linalg.eigvalsh(cov)[0]
-    jitter = jnp.maximum(eig_floor - min_eigenvalue, 0.0)
     eye = jnp.eye(dim, dtype=cov.dtype)
-    return jnp.linalg.cholesky(cov + jitter * eye)
+    return jnp.linalg.cholesky(cov + _EPS * eye)
 
 
 def _constrain_chol_full(chol_free: Array) -> Array:
@@ -386,8 +382,8 @@ class MVN(Approx):
             scale = jnp.sqrt(jnp.diag(cov))
             return tfd.MultivariateNormalDiag(mean, scale_diag=scale)
 
-        # Reuse the sigma-point Cholesky stabilization so sampling/KL remain
-        # finite for the same near-singular float32 cancellation cases.
+        # Use the same fixed-_EPS jittered Cholesky as sigma points and
+        # canonical conversion.
         chol = _stabilized_full_cholesky(cov)
         return tfd.MultivariateNormalTriL(loc=mean, scale_tril=chol)
 
@@ -592,9 +588,13 @@ def _hadamard_transition_points(
     (in ``[2*dim, max(2, 4*dim - 4)]``, strictly ``2*dim`` when ``dim`` is a power of 2).
     All weights are strictly positive (``1 / n_points``), guaranteeing PSD
     predictive covariances and avoiding float32 weight cancellation. For
-    full MVNs the Cholesky factor uses a scale-aware diagonal jitter on the
-    moment-reconstructed covariance, so the point covariance matches the
-    jittered covariance rather than the raw unjittered ``P``.
+    full MVNs the Cholesky factor is ``cholesky(P_hat + _EPS * I)`` where
+    ``P_hat`` is the unpacked covariance (which already includes its own
+    ``_EPS * I`` floor), so the point covariance matches the fixed-jitter
+    effective covariance rather than raw ``P``. The fixed jitter may round away
+    at large scales, so severe float32 cancellation or remaining
+    indefiniteness can still produce non-finite factors; no adaptive eigenvalue
+    floor is applied.
     """
     del key, mc_size
     mean, cov = approx.unpack(moment)
