@@ -190,7 +190,9 @@ def _pairwise_sample_covariance(y_centered: Array) -> Array:
         mean_i = overlap_sum_y / safe_counts
         mean_j = overlap_sum_y.T / safe_counts
 
-        chunk_size = 64
+        # Cap chunk_size so each (chunk_size, d, d) intermediate stays <= ~4 MB
+        # in float32 even for high-dimensional recordings.
+        chunk_size = max(1, min(64, (1 << 20) // max(d * d, 1)))
         n_chunks = max(1, -(-n // chunk_size))
         pad = n_chunks * chunk_size - n
         y_padded = jnp.pad(y_safe, ((0, pad), (0, 0)))

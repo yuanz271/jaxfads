@@ -279,8 +279,9 @@ returns fully qualified, root-relative paths such as `"noise"`; the trainer
 combines these with `model.frozen_paths()` and `conf.freeze_paths`
 (deduplicated). Before running any transform initializer, the trainer raises
 `ValueError` if a transform's `frozen_paths(model)` overlaps `model.frozen_paths()`
-(for example, pairing `mvn_noise` with a fixed-prior `HidaMatern` model) or
-overlaps `conf.freeze_paths`. Overlap is exact matching or dot-prefix
+(for example, pairing `mvn_noise` with a fixed-prior `HidaMatern` model),
+overlaps `conf.freeze_paths`, or overlaps another active transform's
+`frozen_paths(model)`. Overlap is exact matching or dot-prefix
 containment (e.g. `"noise"` overlaps `"noise.sub"` and vice versa). Overlap
 between `conf.freeze_paths` and `model.frozen_paths()` is allowed and simply
 deduplicated.

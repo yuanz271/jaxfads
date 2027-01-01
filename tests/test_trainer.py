@@ -622,6 +622,79 @@ def test_train_rejects_transform_frozen_path_overlapping_freeze_paths(
         train(model, gaussian_sample_data, conf=trainer_config)
 
 
+def test_train_rejects_overlapping_transform_frozen_paths(
+    gaussian_model_conf,
+    trainer_config,
+    gaussian_sample_data,
+):
+    """Two active transforms claiming overlapping frozen paths raise ValueError."""
+    trainer_config.model_transformations = [
+        {"name": "mvn_noise", "q_scale": 0.25},
+    ]
+    model = XFADS(gaussian_model_conf, jrnd.key(0))
+    with pytest.raises(ValueError, match="conflicts with another transform"):
+        train(
+            model,
+            gaussian_sample_data,
+            conf=trainer_config,
+            model_transformations=(MVNNoiseMstep(q_scale=0.1),),
+        )
+
+
+def test_train_splits_distinct_keys_for_forward_and_transforms(
+    gaussian_model_conf,
+    trainer_config,
+    gaussian_sample_data,
+    monkeypatch,
+):
+    """Forward pass and transforms receive independent PRNG keys at init and step."""
+    init_keys: list[jax.Array] = []
+    step_keys: list[jax.Array] = []
+    forward_keys: list[jax.Array] = []
+
+    orig_call = XFADS.__call__
+
+    def _capture_forward(self, *args, key, **kwargs):
+        jax.debug.callback(lambda k: forward_keys.append(k), jrnd.key_data(key))
+        return orig_call(self, *args, key=key, **kwargs)
+
+    monkeypatch.setattr(XFADS, "__call__", _capture_forward)
+
+    class _KeyRecorder:
+        def initialize(self, model, *, key):
+            init_keys.append(jrnd.key_data(key))
+            return model
+
+        def __call__(self, model, batch, forward, *, key):
+            del batch, forward
+            jax.debug.callback(lambda k: step_keys.append(k), jrnd.key_data(key))
+            return model
+
+        def frozen_paths(self, model):
+            del model
+            return []
+
+    model = XFADS(gaussian_model_conf, jrnd.key(0))
+    trainer_config.max_epoch = 1
+    trainer_config.model_transformations = []
+    train(
+        model,
+        gaussian_sample_data,
+        conf=trainer_config,
+        model_transformations=(_KeyRecorder(), _KeyRecorder()),
+    )
+
+    assert len(init_keys) == 2
+    assert not jnp.array_equal(init_keys[0], init_keys[1])
+    assert len(forward_keys) >= 1 and len(step_keys) == 2 * len(forward_keys)
+    # Within each step, the two transform keys must differ from each other and forward.
+    for i, fk in enumerate(forward_keys):
+        tk0, tk1 = step_keys[2 * i], step_keys[2 * i + 1]
+        assert not jnp.array_equal(tk0, tk1)
+        assert not jnp.array_equal(tk0, fk)
+        assert not jnp.array_equal(tk1, fk)
+
+
 def test_train_freeze_paths_overlapping_model_frozen_paths_succeeds(
     trainer_config,
 ):

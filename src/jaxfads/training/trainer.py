@@ -94,6 +94,16 @@ def _collect_and_check_transform_paths(
                 f"{type(transform).__name__} conflicts with freeze_paths: "
                 f"{conf_overlap}"
             )
+        transform_overlap = sorted({
+            path
+            for path in paths
+            if any(_paths_overlap(path, owned) for owned in transform_paths)
+        })
+        if transform_overlap:
+            raise ValueError(
+                f"{type(transform).__name__} conflicts with another transform's "
+                f"frozen paths: {transform_overlap}"
+            )
         transform_paths.extend(paths)
     return model_frozen_paths, transform_paths
 
@@ -394,8 +404,10 @@ def _run_training_loop(
 
         beta = beta_schedule(step) if beta_schedule is not None else 1.0
 
+        key_step, key_transforms = jr.split(key)
+
         def loss_fn(current_model):
-            key_loss, key_forward = jr.split(key)
+            key_loss, key_forward = jr.split(key_step)
             elbo_key = jr.fold_in(key_loss, 0)
             loss, forward = _loss_and_forward(
                 current_model, batch, key_forward, elbo_key, beta=beta
@@ -409,7 +421,7 @@ def _run_training_loop(
         updates, opt_state = optimizer.update(grads, opt_state, params)
         model = eqx.apply_updates(model, updates)
         if model_transformations:
-            transform_keys = jr.split(key, len(model_transformations))
+            transform_keys = jr.split(key_transforms, len(model_transformations))
             for transform, transform_key in zip(
                 model_transformations, transform_keys, strict=True
             ):
@@ -568,8 +580,12 @@ def train(
 
     key = jr.key(conf.seed)
     key, init_key = jr.split(key)
-    for transform in model_transformations:
-        model = transform.initialize(model, key=init_key)
+    if model_transformations:
+        init_keys = jr.split(init_key, len(model_transformations))
+        for transform, transform_init_key in zip(
+            model_transformations, init_keys, strict=True
+        ):
+            model = transform.initialize(model, key=transform_init_key)
     # Re-evaluate frozen paths on the initialized model so the freeze mask
     # matches the post-initialize structure and any new conflicts fail fast.
     model_frozen_paths, transform_paths = _collect_and_check_transform_paths(

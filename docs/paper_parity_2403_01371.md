@@ -33,7 +33,7 @@ Legend:
 
 - The paper's major scalability contribution (structured low-rank matrix identities through filtering and KL computation) is not implemented as the main compute path.
 - The low-rank encoder parameterization (`MVN(dim, rank=r)`) is a compact layer, but downstream operations still use dense Gaussian algebra.
-- Indexing convention: `XFADS` shifts the natural-parameter beta sequence by one step (`b[:, t]` summarizes strictly future `a[:, t+1:T]` with `b[:, T-1] = 0`), directly matching paper `β_{t+1}` and `β_{T+1} = 0`.
+- Indexing convention: `XFADS` encodes strictly future `a[:, 1:]` directly and appends `b[:, T-1] = 0` (`b[:, t]` summarizes strictly future `a[:, t+1:T]`), directly matching paper `β_{t+1}` and `β_{T+1} = 0`.
 - The unified `free_to_natural` emits `h` independently of `J = diag(softplus(d)) + L Lᵀ`. Paper Eq. 19 constrains the linear natural parameter via `h = Kᵀb` so that both `h` and `J = KᵀK` are determined by the same low-rank factor `K` and shift `b`. The current implementation decouples them: the encoder emits `h` as a free vector and constructs `J` separately from a diagonal baseline plus `L Lᵀ`. This gives the encoder strictly more degrees of freedom per update site; the diagonal baseline also prevents unbounded posterior means (`J⁻¹h` stays bounded even when `L ≈ 0`).
 
 ## Documented Extensions Beyond the Paper
