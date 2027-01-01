@@ -118,6 +118,29 @@ def _damping_inv(a: Array, damping: float = _EPS) -> Array:
     return jnp.linalg.solve(a + damping * eye, eye)
 
 
+def _stabilized_full_cholesky(cov: Array) -> Array:
+    """Cholesky of a full MVN covariance with minimal scale-aware jitter.
+
+    ``unpack`` already adds ``_EPS * I`` to the reconstructed covariance.
+    That absolute floor cannot overcome float32 cancellation when
+    ``E[z zᵀ] - m mᵀ`` loses low-order bits (``||m||² >> cov``) or when a
+    near-singular covariance acquires small negative round-off eigenvalues.
+    We add the smallest diagonal jitter needed to lift the smallest eigenvalue
+    to at least ``_EPS * dim * sum_i |cov_ii|`` (the natural float32
+    perturbation scale of the covariance). Well-conditioned covariances need
+    no extra jitter and are left unchanged; the ``_EPS`` floor already added
+    by ``unpack`` is not duplicated. The jitter cannot recover covariance bits
+    already lost in the packed moment; it only keeps the Cholesky finite.
+    """
+    dim = cov.shape[-1]
+    diag_scale = jnp.sum(jnp.abs(jnp.diag(cov)))
+    eig_floor = _EPS * dim * diag_scale
+    min_eigenvalue = jnp.linalg.eigvalsh(cov)[0]
+    jitter = jnp.maximum(eig_floor - min_eigenvalue, 0.0)
+    eye = jnp.eye(dim, dtype=cov.dtype)
+    return jnp.linalg.cholesky(cov + jitter * eye)
+
+
 def _constrain_chol_full(chol_free: Array) -> Array:
     """Map unconstrained lower-triangular matrix to valid Cholesky factor."""
     tril = jnp.tril(chol_free)
@@ -363,7 +386,10 @@ class MVN(Approx):
             scale = jnp.sqrt(jnp.diag(cov))
             return tfd.MultivariateNormalDiag(mean, scale_diag=scale)
 
-        return tfd.MultivariateNormalFullCovariance(mean, cov)
+        # Reuse the sigma-point Cholesky stabilization so sampling/KL remain
+        # finite for the same near-singular float32 cancellation cases.
+        chol = _stabilized_full_cholesky(cov)
+        return tfd.MultivariateNormalTriL(loc=mean, scale_tril=chol)
 
     def sample_by_moment(self, key: Array, moment: Array, mc_size: int) -> Array:
         """See base class."""
@@ -463,7 +489,7 @@ class MVN(Approx):
         mean, cov = self.unpack(moment)
 
         if self._layout.is_full:
-            chol = jnp.linalg.cholesky(cov)
+            chol = _stabilized_full_cholesky(cov)
             return MVNParam(loc=mean, chol=chol)
 
         var = jnp.diag(cov)
@@ -565,7 +591,10 @@ def _hadamard_transition_points(
     Ignores ``key`` and ``mc_size``; point count is ``2 * 2**ceil(log2(dim))``
     (in ``[2*dim, max(2, 4*dim - 4)]``, strictly ``2*dim`` when ``dim`` is a power of 2).
     All weights are strictly positive (``1 / n_points``), guaranteeing PSD
-    predictive covariances and avoiding float32 weight cancellation.
+    predictive covariances and avoiding float32 weight cancellation. For
+    full MVNs the Cholesky factor uses a scale-aware diagonal jitter on the
+    moment-reconstructed covariance, so the point covariance matches the
+    jittered covariance rather than the raw unjittered ``P``.
     """
     del key, mc_size
     mean, cov = approx.unpack(moment)
@@ -577,7 +606,7 @@ def _hadamard_transition_points(
         std = jnp.sqrt(jnp.maximum(jnp.diag(cov), 0.0))
         points = mean[None, :] + offsets * std[None, :]
     else:
-        chol = jnp.linalg.cholesky(cov)
+        chol = _stabilized_full_cholesky(cov)
         points = mean[None, :] + offsets @ chol.T
 
     weights = jnp.full((n_points,), 1.0 / n_points, dtype=mean.dtype)

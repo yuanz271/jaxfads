@@ -159,14 +159,41 @@ w_j = \frac{1}{2M}
 \quad (j = 1, \ldots, 2M),
 $$
 
-where $L L^\mathsf{T} = P$ (Cholesky factor for full MVN; elementwise standard
-deviation for `rank=0` diagonal MVN).
+where $L L^\mathsf{T} = \tilde P$, with $\tilde P$ the recovered (stabilized)
+covariance used for propagation. Reconstructing covariance from packed second
+moments loses low-order float32 bits when $\|m\|^2 \gg P$, and a near-singular
+covariance can acquire small negative round-off eigenvalues. Let $\hat P$ be the
+unpacked covariance, which already includes the diagonal floor $\epsilon_0 I$
+($\epsilon_0 = \texttt{\_EPS}$): for diagonal MVN $\tilde P = \hat P$ is the
+recovered diagonal covariance (elementwise variances clamped below by
+$\epsilon_0$), so it is not necessarily the original $P$ under cancellation and
+needs no Cholesky jitter. For full MVN, the Cholesky stabilization adds the
+minimal nonnegative diagonal jitter needed to lift the smallest eigenvalue to
+$\Delta = \epsilon_0 D \sum_i |\hat P_{ii}|$:
+
+$$
+\tilde P = \hat P + \max\!\big(0,\, \Delta - \lambda_{\min}(\hat P)\big) I.
+$$
+
+For full MVN, well-conditioned covariances ($\lambda_{\min}(\hat P) \ge
+\Delta$) need no additional jitter and $\tilde P = \hat P$. Thus, for full MVN
+the sigma-point second moment is the stabilized *recovered* covariance
+$\tilde P$, not the raw underlying $P$: in exact arithmetic $\tilde P = P +
+(\epsilon_0 + j) I$ with jitter $j \ge 0$, but in float32 when $\|m\|^2 \gg P$
+the reconstructed $\hat P$ can already differ from $P$ non-isotropically due to
+round-off, and the jitter only lifts its smallest eigenvalue. The jitter is
+purely numerical stabilization: it cannot recover covariance information
+already lost in the packed moment.
 
 **Properties.** With uniform strictly positive weights $w_j = 1/(2M)$:
 
-- **Exact 1st and 2nd moments:** $\sum_j w_j X_j = m$ and
-  $\sum_j w_j (X_j - m)(X_j - m)^\mathsf{T} = \frac{1}{M} L H^\mathsf{T} H L^\mathsf{T} = P$
-  (exact for all affine maps and for the mean of all quadratic maps).
+- **Exact 1st and 2nd moments:** $\sum_j w_j X_j = m$ exactly, and
+  $\sum_j w_j (X_j - m)(X_j - m)^\mathsf{T} = \frac{1}{M} L H^\mathsf{T} H L^\mathsf{T} = \tilde P$
+  (exact for all affine maps and for the mean of all quadratic maps). Thus,
+  both layouts represent a recovered covariance $\tilde P$, not necessarily
+  the original un-reconstructed $P$: for full MVN $\tilde P$ is the jittered
+  recovered covariance, while diagonal MVN has no Cholesky jitter but still
+  uses unpack's recovered diagonal variances and absolute floor.
 - **Exact odd central moments:** all odd central moments vanish by $\pm H$
   symmetry.
 - **Dimension-invariant spread and off-diagonal 4th moments:** every coordinate
@@ -302,7 +329,14 @@ In this codebase, inference-mode semantics are:
   natural parameters `λ_t = λ̆_t + b_t` (with strictly future `b_t`, `b_{T-1} = 0`),
   and predictive moments `moment_p` propagated in parallel from the reconstructed
   smoothing posterior `moment[:-1]` so the ELBO KL pairs `π_t` with
-  `E_{π_{t-1}}[p(z_t | z_{t-1})]`
+  `E_{π_{t-1}}[p(z_t | z_{t-1})]`. When transition propagation is stochastic
+  (e.g. Monte Carlo via `MVN(use_sigma_points=False)`), each parallel
+  prediction step reuses the exact per-step propagation key consumed by the
+  filtering recursion at that time step. This common-random-number coupling
+  ensures that with zero sites the reconstructed predictions reproduce the
+  filtering predictions instead of injecting independent Monte Carlo noise
+  into the KL term; deterministic sigma points ignore keys, so their
+  predictions are unaffected.
 
 ### Practical Mode API
 

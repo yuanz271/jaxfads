@@ -229,9 +229,13 @@ def _site_filter(
         Filtered moment parameters for each time step.
     moment_p : Array, shape (T, param_dim)
         Predicted moment parameters from dynamics.
+    propagation_keys : Array, shape (T - 1, ...)
+        Per-step PRNG keys consumed by the prediction propagation from
+        ``t - 1`` to ``t`` (empty when ``T <= 1``).
     The recursion returns only natural, posterior-moment, and
-    predictive-moment arrays. Trainer-side M-step policies derive any
-    required statistics from those outputs.
+    predictive-moment arrays plus the propagation keys used by causal
+    reconstruction. Trainer-side M-step policies derive any required
+    statistics from those outputs.
 
     Notes
     -----
@@ -261,11 +265,11 @@ def _site_filter(
         )
         nature_p_t = approx.moment_to_natural(moment_p_t)
         nature_t = nature_p_t + site_t
-        return (key, nature_t), (moment_p_t, nature_t)
+        return (key, nature_t), (moment_p_t, nature_t, ky)
 
     key, ky = jrnd.split(key)
     scan_body = eqx.filter_checkpoint(ff)
-    _, (moment_p, nature_f) = scan(
+    _, (moment_p, nature_f, propagation_keys) = scan(
         scan_body,
         init=(ky, nature_f_1),
         xs=(site_natural[1:], u[:-1], c[:-1]),  # t = 2 ... T+1
@@ -278,7 +282,7 @@ def _site_filter(
         moment_p,
     ))  # prediction of t=1 is the prior
 
-    return nature_f, moment_f, moment_p
+    return nature_f, moment_f, moment_p, propagation_keys
 
 
 def filter(
@@ -295,7 +299,8 @@ def filter(
     This returns filtering natural/moment parameters, predictive moments,
     and three inference arrays; M-step policies derive statistics from them.
     """
-    return _site_filter(model, key, _t, alpha, u, c)
+    nature_f, moment_f, moment_p, _ = _site_filter(model, key, _t, alpha, u, c)
+    return nature_f, moment_f, moment_p
 
 
 def smooth(
@@ -310,12 +315,13 @@ def smooth(
     """
     Smoothing-side recursion using additive natural sites ``alpha + beta``.
     """
-    return _site_filter(model, key, _t, alpha + beta, u, c)
+    nature_f, moment_f, moment_p, _ = _site_filter(model, key, _t, alpha + beta, u, c)
+    return nature_f, moment_f, moment_p
 
 
 def _parallel_predictive_moments(
     model,
-    key: Array,
+    keys: Array,
     moment: Array,
     u: Array,
     c: Array,
@@ -323,7 +329,6 @@ def _parallel_predictive_moments(
     """Compute one-step predictive moments in parallel from posterior moments."""
     approx = model.approx
     noise = approx.canon_to_moment(approx.free_to_canon(model.noise))
-    keys = jrnd.split(key, moment.shape[0] - 1)
     step = partial(
         expected_predictive_moment,
         f=model.transition,
@@ -357,12 +362,20 @@ def causal(
     and propagates predictive moments ``moment_p`` in parallel from the
     reconstructed smoothing posterior ``moment[:-1]`` so the ELBO KL term
     pairs ``moment[t]`` with the predictive distribution of ``moment[t-1]``.
+    When the approximation draws stochastic points (e.g. Monte Carlo with
+    ``use_sigma_points=False``), the parallel prediction reuses the exact
+    per-step propagation keys consumed by the filtering recursion. This
+    common-random-number coupling makes zero-site causal predictions match
+    the filtering predictive moments (and the zero-beta posterior) instead
+    of injecting independent sampling noise into the KL term.
     """
-    key_filt, key_pred = jrnd.split(key)
-    check_nature, _, _ = filter(model, key_filt, _t, alpha, u, c)
+    key_filt, _ = jrnd.split(key)
+    check_nature, _, _, propagation_keys = _site_filter(
+        model, key_filt, _t, alpha, u, c
+    )
     nature = check_nature + beta
     moment = jax.vmap(model.approx.natural_to_moment)(nature)
-    moment_p = _parallel_predictive_moments(model, key_pred, moment, u, c)
+    moment_p = _parallel_predictive_moments(model, propagation_keys, moment, u, c)
     return nature, moment, moment_p
 
 
@@ -384,7 +397,8 @@ def nofilt(
     """
     nature = alpha
     moment = jax.vmap(model.approx.natural_to_moment)(nature)
-    moment_p = _parallel_predictive_moments(model, key, moment, u, c)
+    keys = jrnd.split(key, moment.shape[0] - 1)
+    moment_p = _parallel_predictive_moments(model, keys, moment, u, c)
     return nature, moment, moment_p
 
 

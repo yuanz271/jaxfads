@@ -26,6 +26,23 @@ def _random_cov(key, dim: int, rank: int):
     return _random_pd(key, dim) if rank > 0 else _random_diag_pd(key, dim)
 
 
+def _cancelled_full_moment():
+    mvn = MVN(dim=3, rank=3)
+    mean = jnp.array([37.3, -181.7, 243.1], dtype=jnp.float32)
+    cov = (
+        jnp.array(
+            [
+                [1.0, 0.9, 0.8],
+                [0.9, 1.0, 0.85],
+                [0.8, 0.85, 1.0],
+            ],
+            dtype=jnp.float32,
+        )
+        * 1e-3
+    )
+    return mvn, mean, cov, mvn.pack(mean, cov)
+
+
 @pytest.mark.parametrize("dim,rank", [(1, 1), (1, 0), (4, 4), (4, 0)])
 def test_param_size(dim, rank):
     mvn = MVN(dim=dim, rank=rank)
@@ -212,7 +229,6 @@ def test_encoder_free_zero_baseline_matches_across_ranks(rank):
 
 
 def test_registry_lookup():
-
     assert Approx.get_subclass("MVN") is MVN
 
 
@@ -281,6 +297,46 @@ def test_mvn_layout_properties(rank, expected_full, expected_diag):
     _, cov_rec = mvn.unpack(mvn.canon_to_moment(mvn.free_to_canon(free)))
     chex.assert_trees_all_close(cov_rec, cov, atol=1e-4)
     assert mvn.free_from_kw(scale=1.0).dtype == jnp.result_type(1.0)
+
+
+def test_mvn_full_cholesky_stabilized_under_float32_cancellation():
+    """Full MVN Cholesky paths stay finite when unpack cancels to non-PSD."""
+    mvn, mean, _, moment = _cancelled_full_moment()
+
+    points, weights = mvn.transition_points(jrnd.key(0), moment, mc_size=4)
+    chex.assert_tree_all_finite(points)
+    chex.assert_trees_all_close(
+        jnp.sum(weights[:, None] * points, axis=0), mean, atol=1e-4
+    )
+    centered = points - mean
+    emp_cov = jnp.einsum("k,ki,kj->ij", weights, centered, centered)
+    assert float(jnp.min(jnp.linalg.eigvalsh(emp_cov))) >= -1e-6
+
+    canon = mvn.moment_to_canon(moment)
+    chex.assert_tree_all_finite(canon.chol)
+
+
+def test_mvn_full_kl_stabilized_under_float32_cancellation():
+    """Full MVN KL uses stabilized Cholesky and stays finite under cancellation."""
+    mvn, mean, cov, moment = _cancelled_full_moment()
+
+    self_kl = mvn.kl(moment, moment)
+    assert bool(jnp.isfinite(self_kl))
+    assert abs(float(self_kl)) < 1e-4
+
+    other = mvn.pack(mean + jnp.array([1.0, -2.0, 0.5], dtype=jnp.float32), cov)
+    cross_kl = mvn.kl(moment, other)
+    assert bool(jnp.isfinite(cross_kl))
+    assert float(cross_kl) >= -1e-5
+
+
+def test_mvn_full_mc_sampling_stabilized_under_float32_cancellation():
+    """Full MVN Monte Carlo sampling uses the stabilized Cholesky factor."""
+    mvn, _, _, moment = _cancelled_full_moment()
+
+    samples = mvn.sample_by_moment(jrnd.key(0), moment, mc_size=8)
+    chex.assert_shape(samples, (8, 3))
+    chex.assert_tree_all_finite(samples)
 
 
 def test_mvn_natural_to_moment_consistent_damped_solve():

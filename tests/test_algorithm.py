@@ -169,6 +169,28 @@ def test_causal_predictive_moments_pair_with_reconstructed_posterior(diag):
     assert float(jnp.max(jnp.abs(mean_pred[1:] - mean_filt_pred[1:]))) > 0.5
 
 
+def test_causal_zero_site_mc_reuses_filter_keys():
+    """Zero-site causal predictions must reuse each filter propagation key."""
+    from jaxfads.distributions import MVN
+
+    state_dim, T, mc_size = 3, 5, 16
+    approx = MVN(dim=state_dim, rank=state_dim, use_sigma_points=False)
+    model = _DummyModel(approx, state_dim, mc_size=mc_size, cov=0.05)
+    key = jr.key(40)
+    param_dim = approx.param_size()
+
+    alpha = jnp.zeros((T, param_dim))
+    beta = jnp.zeros((T, param_dim))
+    u = jnp.zeros((T, 0))
+    c = jnp.zeros((T, 0))
+
+    _, moment, moment_p = core.causal(model, key, jnp.arange(T), alpha, beta, u, c)
+
+    chex.assert_trees_all_close(moment_p, moment, atol=1e-5)
+    kl = jax.vmap(approx.kl)(moment, moment_p)
+    assert float(jnp.max(kl)) < 1e-6
+
+
 def test_nofilt_shapes_and_finite():
     """core.nofilt passes alpha straight through with valid shapes and finiteness."""
     from jaxfads.distributions import MVN

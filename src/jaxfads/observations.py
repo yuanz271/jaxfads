@@ -794,14 +794,15 @@ class Gaussian(eqx.Module, strict=True):
         """Initialize diagonal observation noise via model-free lag-1/2 nugget.
 
         Leaves ``unconstrained_cov`` unchanged when ``y`` has fewer than 2 time
-        steps or no finite entries for a channel.
+        steps or when a channel has fewer than two finite observations, since
+        no variance or lag covariance can be estimated from a single sample.
         """
         del t, u, c
         if y.shape[1] < 2:
             return self
-        has_valid = jnp.any(jnp.isfinite(y), axis=(0, 1))
+        has_enough = jnp.sum(jnp.isfinite(y), axis=(0, 1)) > 1
         r_est = estimate_gaussian_obs_cov(y)
-        r_new = jnp.where(has_valid, r_est, self.cov())
+        r_new = jnp.where(has_enough, r_est, self.cov())
         return self.with_cov(r_new)
 
     def cov(self):

@@ -365,21 +365,51 @@ $$
    floor prevents underflow when $R_d \ll \sigma_s^2\omega^2\Delta t^2$.
 
 All empirical moments are accumulated over finite entries/pairs (`jnp.isfinite`),
-leaving $R_d$ unchanged on channels without valid data or when $T < 2$. Calling
-`model.initialize(*data)` runs `Gaussian.initialize` before `GLM.initialize`
-passes the resulting per-channel $\operatorname{diag}(\hat R)$ into the default
-`"fa"` readout initializer ($\operatorname{Cov}_{\text{signal}} = \operatorname{Cov}(y) - \operatorname{diag}(\hat R)$)
+leaving $R_d$ unchanged at its configured value when $T < 2$ or when a channel
+has fewer than two finite observations. Calling `model.initialize(*data)`
+reaches `GLM.initialize`, which first calls `Gaussian.initialize` to set the
+likelihood covariance and then runs the configured readout initializer. The
+default `"fa"` initializer subtracts the resulting per-channel
+$\operatorname{diag}(\hat R)$ from the sample covariance
+($\operatorname{Cov}_{\text{signal}} = \operatorname{Cov}(y) - \operatorname{diag}(\hat R)$)
 unless `obs_conf.readout_init_conf.obs_noise_var` is explicitly set. To keep
-this model-free $R$ fixed throughout training, omit `gaussian_observation` from
-`model_transformations` and add `"observation.likelihood.unconstrained_cov"` to
-`freeze_paths`.
+this model-free $R$ fixed throughout training, omit `gaussian_observation`
+from `model_transformations` and add
+`"observation.likelihood.unconstrained_cov"` to `freeze_paths`.
+
+`obs_conf.readout_init_conf.obs_noise_var` is **not** the Gaussian likelihood
+covariance. It only sets the noise variance subtracted during `"fa"` readout
+initialization (overriding the resolved likelihood covariance for that
+loading estimate); it does not set $R$. The Gaussian likelihood covariance is
+initialized by `Gaussian.initialize` from the model-free estimator (falling
+back to `obs_conf.cov` on channels with insufficient data or when $T < 2$). To
+set an explicit likelihood covariance after initialization, use the public
+`Gaussian.with_cov` method and install it on the model:
+
+```python
+import equinox as eqx
+
+model = eqx.tree_at(
+    lambda m: m.observation.likelihood,
+    model,
+    model.observation.likelihood.with_cov(r),
+)
+```
+
+Then omit `gaussian_observation` and freeze
+`"observation.likelihood.unconstrained_cov"` as above. With
+`gaussian_observation` enabled, each training step instead overwrites $R$
+with the closed-form M-step in the previous section.
 
 **Caveats.** The estimator assumes temporally white measurement noise, a
 slowly varying mean, and sufficiently fine sampling ($\omega\Delta t \ll 1$).
 Temporally correlated sensor noise appears in $\hat\gamma_{y,d}(1), \hat\gamma_{y,d}(2)$
 and is attributed to signal rather than $R$, while abrupt step jumps in a
-time-varying mean (`n_steps > 0`) are attributed to $R$; in those cases, supply
-`obs_noise_var` explicitly.
+time-varying mean (`n_steps > 0`) are attributed to $R$. In those cases, set
+the Gaussian likelihood covariance explicitly via `Gaussian.with_cov` (and
+freeze it if it should not be updated), and optionally pass
+`readout_init_conf.obs_noise_var` to control the noise subtracted by the FA
+readout initializer.
 
 ### MVN process-noise update
 

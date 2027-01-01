@@ -475,6 +475,43 @@ def test_gaussian_initialize_handles_missing_and_short_sequences():
     chex.assert_trees_all_close(gn.cov()[2], g.cov()[2])
 
 
+def test_gaussian_initialize_preserves_configured_noise_for_single_observation():
+    """A channel with one finite observation keeps its configured noise."""
+    obs_dim = 3
+    conf = _gaussian_conf(latent_dim=1, observation_dim=obs_dim)
+    conf.cov = [0.4, 0.6, 0.8]
+    g = Gaussian(conf, jrnd.key(0))
+
+    n_trials, n_steps = 4, 6
+    y = jnp.full((n_trials, n_steps, obs_dim), jnp.nan)
+    y = y.at[:, :, 1].set(jrnd.normal(jrnd.key(1), (n_trials, n_steps)) * 3.0)
+    y = y.at[1, 2, 0].set(5.0)
+
+    g_init = g.initialize(
+        jnp.broadcast_to(jnp.arange(n_steps), (n_trials, n_steps)),
+        y,
+        jnp.zeros((n_trials, n_steps, 0)),
+        jnp.zeros((n_trials, n_steps, 0)),
+    )
+    cov = g_init.cov()
+    chex.assert_trees_all_close(cov[0], jnp.asarray(0.4, dtype=cov.dtype), atol=1e-5)
+    chex.assert_trees_all_close(cov[2], jnp.asarray(0.8, dtype=cov.dtype), atol=1e-5)
+    assert float(cov[1]) > 1.0
+    assert float(cov[0]) > 1e-3
+
+    # GLM.initialize propagates the retained likelihood noise to FA readout init.
+    glm = GLM(conf, jrnd.key(0)).initialize(
+        jnp.broadcast_to(jnp.arange(n_steps), (n_trials, n_steps)),
+        y,
+        jnp.zeros((n_trials, n_steps, 0)),
+        jnp.zeros((n_trials, n_steps, 0)),
+    )
+    chex.assert_trees_all_close(
+        glm.likelihood.cov()[0], jnp.asarray(0.4, dtype=cov.dtype), atol=1e-5
+    )
+    chex.assert_tree_all_finite(glm.readout.weight)
+
+
 @pytest.mark.parametrize("likelihood", ["Gaussian", "Poisson"])
 @pytest.mark.parametrize("n_steps", [0, 8])
 def test_glm_initialize_handles_missing_observations(likelihood, n_steps):

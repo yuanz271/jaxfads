@@ -131,6 +131,45 @@ def test_train_with_configured_model_transformations(
     assert jnp.isfinite(trained.noise).all()
 
 
+def test_mvn_noise_mstep_unchanged_by_zero_site_mc_causal():
+    """Zero-site causal Monte Carlo must not induce spurious KL or Q drift."""
+    from jaxfads import core
+
+    d, T, mc_size = 3, 5, 16
+    conf = make_model_conf(
+        state_dim=d,
+        observation_dim=4,
+        dynamics="Identity",
+        integrator="Identity",
+        approx_kwargs={"rank": d, "use_sigma_points": False},
+        likelihood="Gaussian",
+        mc_size=mc_size,
+    )
+    model = XFADS(conf, jrnd.key(0))
+    q = 0.05 * jnp.eye(d)
+    model = eqx.tree_at(lambda m: m.noise, model, model.approx.cov_to_free(q))
+    approx = model.approx
+    alpha = jnp.zeros((T, approx.param_size()))
+    beta = jnp.zeros_like(alpha)
+    u = jnp.zeros((T, 0))
+    c = jnp.zeros((T, 0))
+
+    nature, moment, moment_p = core.causal(
+        model, jrnd.key(1), jnp.arange(T), alpha, beta, u, c
+    )
+    kl = jax.vmap(approx.kl)(moment, moment_p)
+    assert float(jnp.max(kl)) < 1e-6
+
+    updated = MVNNoiseMstep(q_scale=0.05, q_prior_fraction=0.0)(
+        model,
+        (None, None, None, None),
+        (nature[None], moment[None], moment_p[None]),
+        key=jrnd.key(2),
+    )
+    q_new = updated.approx.free_to_cov(updated.noise)
+    chex.assert_trees_all_close(q_new, q, atol=5e-5)
+
+
 def test_mvn_noise_mstep_initializes_isotropic_q(gaussian_model_conf):
     """q_scale initializes Q to q_scale times identity."""
     gaussian_model_conf.state_dim = 3
