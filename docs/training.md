@@ -134,9 +134,17 @@ configs:
 
 ```python
 trainer_conf = {
+    # Override the default transform list so mvn_noise does not own `noise`.
+    "model_transformations": [{"name": "gaussian_observation"}],
     "freeze_paths": ["noise"],  # freeze process noise
 }
 ```
+
+Because a transform's frozen paths may not overlap `conf.freeze_paths`,
+freezing `"noise"` (or any transform-owned leaf) requires a
+`model_transformations` list that omits the owning transform; the default
+`mvn_noise` entry conflicts with `"noise"`, and the default `gaussian_observation`
+entry conflicts with `"observation.likelihood.unconstrained_cov"`.
 
 ## Default Optimizer
 
@@ -271,7 +279,11 @@ returns fully qualified, root-relative paths such as `"noise"`; the trainer
 combines these with `model.frozen_paths()` and `conf.freeze_paths`
 (deduplicated). Before running any transform initializer, the trainer raises
 `ValueError` if a transform's `frozen_paths(model)` overlaps `model.frozen_paths()`
-(for example, pairing default `mvn_noise` with a fixed-prior `HidaMatern` model).
+(for example, pairing `mvn_noise` with a fixed-prior `HidaMatern` model) or
+overlaps `conf.freeze_paths`. Overlap is exact matching or dot-prefix
+containment (e.g. `"noise"` overlaps `"noise.sub"` and vice versa). Overlap
+between `conf.freeze_paths` and `model.frozen_paths()` is allowed and simply
+deduplicated.
 
 An explicit `model_transformations: []` configuration performs ordinary
 optimizer-managed training: there are no transform initializers,
@@ -355,7 +367,7 @@ $$
    \qquad
    \hat R_d^{\text{nugget}} = \operatorname{clip}\!\Big(
      \widehat{\operatorname{Var}}(y_d) - \hat\gamma_d(0),\;
-     0.05\,R_d^{\text{diff}},\;
+     \min\big(0.05\,R_d^{\text{diff}},\, \widehat{\operatorname{Var}}(y_d)\big),\;
      \widehat{\operatorname{Var}}(y_d)
    \Big).
    $$
@@ -367,7 +379,16 @@ $$
    floor prevents underflow when $R_d \ll \sigma_s^2\omega^2\Delta t^2$.
 
 All empirical moments are accumulated over finite entries/pairs
-(`jnp.isfinite`). `estimate_gaussian_obs_cov(y)` returns both the variance
+(`jnp.isfinite`). Moreover, centring and variance use an
+**adjacency-participation mask**: only observations belonging to at least one
+finite adjacent pair enter the mean and $\widehat{\operatorname{Var}}(y_d)$,
+and lag-2 pairs (`v2`) require both endpoints to be adjacency-supported. An
+isolated finite observation (including a large outlier with no finite temporal
+neighbour) therefore does not bias the estimate. The nugget clip uses the safe
+lower bound $\min(0.05\,R_d^{\text{diff}}, \widehat{\operatorname{Var}}(y_d))$
+so the floor can never exceed the upper bound. For $T < 2$,
+`estimate_gaussian_obs_cov(y)` returns zero variances with an all-`False`
+support mask. `estimate_gaussian_obs_cov(y)` returns both the variance
 estimate and a per-channel `supported` mask: a channel is supported only when
 it has at least one finite adjacent pair. Missing-lag-2 channels with adjacent
 pairs use the Rice fallback above; channels with no adjacent pairs (including
@@ -396,11 +417,14 @@ default, subtracting its diagonal from the pairwise sample covariance
 ($\operatorname{Cov}_{\text{signal}} = \operatorname{Cov}(y) - \operatorname{diag}(R)$, with pairwise overlap
 means/counts under missingness; pairwise-deletion covariance can be indefinite,
 and negative eigenvalues are clipped to zero when forming the FA loading
-matrix), unless
-`obs_conf.readout_init_conf.obs_noise_var` explicitly overrides the subtracted
-noise variance for that loading estimate. Thus `noise_init="configured"`
-aligns both the Gaussian likelihood and the FA readout to the configured $R$
-without manual parameter surgery.
+matrix). When `latent_dim > observation_dim`, the `"fa"` initializer estimates
+only the top `min(latent_dim, observation_dim)` components from the
+`observation_dim × observation_dim` covariance and zero-pads the remaining
+loading columns, so the returned weight always has shape
+`(observation_dim, latent_dim)`. `obs_conf.readout_init_conf.obs_noise_var`
+still explicitly overrides the noise variance subtracted during `"fa"` loading
+estimation. Thus `noise_init="configured"` aligns both the Gaussian likelihood
+and the FA readout to the configured $R$ without manual parameter surgery.
 
 `obs_conf.readout_init_conf.obs_noise_var` is **not** the Gaussian likelihood
 covariance. It only sets the noise variance subtracted during `"fa"` readout
@@ -412,8 +436,8 @@ initialization; it does not set $R$.
 each optimizer update and overwrites
 `observation.likelihood.unconstrained_cov`; it also declares that path frozen
 from the optimizer. Therefore, to keep the initialized or configured $R$ fixed
-throughout training, omit `gaussian_observation` from
-`model_transformations` and explicitly add
+throughout training, set `model_transformations` explicitly without
+`gaussian_observation` (for example `[]` or only `mvn_noise`) and add
 `"observation.likelihood.unconstrained_cov"` to `freeze_paths` (otherwise the
 optimizer may update it by gradients). With `gaussian_observation` enabled,
 each training step overwrites $R$ with the M-step in the previous section
@@ -584,7 +608,9 @@ The default config sets `q_scale: 0.01` and `q_prior_fraction: 0.0` (unbiased
 exact EM without a hardcoded prior floor). It replaces `noise` and declares
 `noise` frozen from optimizer updates. The built-in transform requires the
 concrete MVN approximation; unsupported representations fail explicitly.
-Omitting the `mvn_noise` entry leaves Q optimizer-managed.
+When a minibatch has fewer than two time steps (`T < 2`), `MVNNoiseMstep`
+returns the model unchanged and preserves `model.noise` (avoiding empty-slice
+NaN updates). Omitting the `mvn_noise` entry leaves Q optimizer-managed.
 
 **Caveats.**
 - *Filtering vs. smoothing fixed points:* in causal filtering (`mode="filter"`),

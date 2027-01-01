@@ -2,6 +2,59 @@
 
 ## Unreleased
 
+* **Breaking (MVN transition points):** `MVN` now uses deterministic symmetric
+  Hadamard sigma points (`2 * 2**ceil(log2(dim))` points with uniform positive
+  weights) instead of unscented-transform sigma points; the `ut_alpha` and
+  `ut_kappa` constructor kwargs were removed. `use_sigma_points=False` opts
+  into the base `Approx` Monte Carlo policy. Full-covariance Cholesky paths
+  (`free_to_canon`, `canon_to_free`, `moment_to_canon`, sigma points, KL, and
+  sampling) share the canonical fixed `_EPS * I` jitter helper.
+* **Breaking (beta indexing and causal inference):** Backward-encoder sites now
+  use the strictly future convention (`b[:, t]` summarizes `a[:, t+1:T]`, with
+  `b[:, T-1] = 0`, matching paper `β_{t+1}` and `β_{T+1} = 0`) in both
+  `smooth` and `causal` modes. Causal predictive moments pair with the
+  reconstructed smoothing posterior, and filtering and parallel prediction
+  share a unified pre-split key schedule (`jax.random.split(key, T - 1)`).
+  With zero sites, `causal` matches `filter` exactly on `nature` and `moment`
+  and matches `moment_p` up to float32 `vmap`-vs-`scan` reduction roundoff
+  (including Monte Carlo propagation).
+* **Breaking (Q M-step):** `MVNNoiseMstep` now uses the exact Gaussian EM/MM
+  second-moment update with float32-safe PSD/diagonal guards, and the default
+  configuration changed to `q_scale=0.01`, `q_prior_fraction=0.0`. A batch
+  with `T < 2` returns the model unchanged and preserves `model.noise`.
+* **Breaking (observation initialization):** Added model-free Gaussian
+  observation-noise initialization (`estimate_gaussian_obs_cov`, Rice
+  first-difference and lag-1/2 autocovariance nugget estimators, missing-data
+  masking, adjacency-supported moments and safe clipping, `T < 2` unsupported).
+  `obs_conf.noise_init` defaults to `"estimate"` (estimate data-driven `R`);
+  set `noise_init="configured"` to retain `obs_conf.cov`.
+  `readout_init_conf.obs_noise_var` still overrides only the noise subtracted
+  by the `"fa"` readout initializer. `Gaussian.initialize` handles missing
+  entries, keeps configured/current covariance on unsupported channels, and is
+  a no-op for `T == 1`. `"fa"` readout initialization now estimates pairwise-
+  deletion covariance under missingness, clips negative eigenvalues, and
+  zero-pads remaining columns when `latent_dim > observation_dim`.
+* **Breaking (trainer freeze/transform conflicts):** `train()` now raises
+  `ValueError` if a transform's `frozen_paths(model)` overlaps either
+  `model.frozen_paths()` or `conf.freeze_paths`, using exact or dot-prefix
+  path containment. Overlap between `conf.freeze_paths` and
+  `model.frozen_paths()` remains allowed (deduplicated). Transform keys are
+  split per transform in `train_step`.
+* **Missing observations:** Encoding masks are caller-owned; `BetaEncoder`
+  accepts an optional step mask, holds its GRU state on masked steps, and
+  trailing missing observation suffixes produce `α = β = 0` prior rollouts.
+  Poisson/Gaussian likelihoods, `GaussianObservationMstep`, and observation
+  initialization mask non-finite observations consistently.
+* **Dynamic model defaults:** `make_mlp` now defaults to `tanh` activations
+  (`AlphaEncoder` opts into `swish`), and the dynamics docs recommend `tanh`
+  with `depth >= 2` for trainable vector fields.
+* **MVN covariance conversion cleanup:** `free_to_cov` and `cov_to_free` now
+  convert directly between free precision parameters and covariance matrices
+  without pack/unpack round-trips or extra `_EPS * I` drift; `free_from_kw`
+  builds diagonal scale covariance directly and `MVN.__eq__` relies on exact
+  type identity. Pointwise Gaussian residual/statistic computation is shared
+  through `gaussian_sq_error`.
+
 ## 0.13.0
 
 * **Bug fix (Gaussian ELBO):** Fixed `Gaussian.eloglik_moments` to compute the

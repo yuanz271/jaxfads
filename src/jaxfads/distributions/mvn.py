@@ -219,9 +219,7 @@ class MVN(Approx):
 
     def __eq__(self, other: object) -> bool:
         return (
-            isinstance(other, type(self))
-            and type(self) is type(other)
-            and self._identity_key() == other._identity_key()
+            type(self) is type(other) and self._identity_key() == other._identity_key()
         )
 
     def __hash__(self) -> int:
@@ -289,10 +287,9 @@ class MVN(Approx):
 
         # full: J = diag(prec) + L @ L^T
         J = jnp.diag(diag_prec)
-        if self._rank > 0:
-            L = jnp.reshape(free[2 * d :], (d, self._rank))
-            J = J + L @ L.T
-            J = 0.5 * (J + J.T)
+        L = jnp.reshape(free[2 * d :], (d, self._rank))
+        J = J + L @ L.T
+        J = 0.5 * (J + J.T)
         return jnp.concatenate((h, J.ravel()))
 
     # ---------------------------------------------------------------------
@@ -435,7 +432,6 @@ class MVN(Approx):
               ``prec_diag_free`` shape ``(D,)``.
         """
         loc, chol_free = self._layout.split_free(free)
-        d = self._layout.dim
 
         if self._layout.is_full:
             # free -> precision Cholesky -> invert -> covariance Cholesky
@@ -443,7 +439,7 @@ class MVN(Approx):
             prec = prec_chol @ prec_chol.T
             cov = _damping_inv(prec)
             cov = 0.5 * (cov + cov.T)
-            chol = jnp.linalg.cholesky(cov + _EPS * jnp.eye(d, dtype=cov.dtype))
+            chol = _stabilized_full_cholesky(cov)
         else:
             # free -> precision diagonal -> invert -> covariance Cholesky
             prec_diag = constrain_positive(chol_free)
@@ -452,24 +448,31 @@ class MVN(Approx):
 
         return MVNParam(loc=loc, chol=chol)
 
-    def canon_to_free(self, canon: MVNParam) -> Array:
-        """See base class."""
-        d = self._layout.dim
+    def _cov_to_prec_free(self, cov: Array) -> Array:
+        """Map a covariance to precision free parameters (no location part).
 
+        For full layout, symmetrizes ``cov``, inverts with diagonal damping,
+        symmetrizes the precision, and Cholesky-factors it with the canonical
+        fixed ``_EPS * I`` jitter. For diagonal layout, maps variances
+        elementwise to precision free parameters.
+        """
         if self._layout.is_full:
-            # covariance Cholesky -> precision -> precision Cholesky -> unconstrain
-            cov = canon.chol @ canon.chol.T
+            cov = 0.5 * (cov + cov.T)
             prec = _damping_inv(cov)
             prec = 0.5 * (prec + prec.T)
-            prec_chol = jnp.linalg.cholesky(prec + _EPS * jnp.eye(d, dtype=prec.dtype))
-            chol_free = _unconstrain_chol_full(prec_chol)
-            return jnp.concatenate((canon.loc, chol_free.ravel()))
-
-        # diagonal: covariance Cholesky -> precision diagonal -> unconstrain
-        var = jnp.diag(canon.chol) ** 2
+            prec_chol = _stabilized_full_cholesky(prec)
+            return _unconstrain_chol_full(prec_chol).ravel()
+        var = cov if cov.ndim == 1 else jnp.diag(cov)
         prec_diag = 1.0 / jnp.maximum(var, _EPS)
-        prec_free = unconstrain_positive(prec_diag)
-        return jnp.concatenate((canon.loc, prec_free))
+        return unconstrain_positive(prec_diag)
+
+    def canon_to_free(self, canon: MVNParam) -> Array:
+        """See base class."""
+        if self._layout.is_full:
+            cov = canon.chol @ canon.chol.T
+        else:
+            cov = jnp.diag(canon.chol) ** 2
+        return jnp.concatenate((canon.loc, self._cov_to_prec_free(cov)))
 
     # ---------------------------------------------------------------------
     # canon ↔ moment
@@ -496,13 +499,15 @@ class MVN(Approx):
     def cov_to_free(self, cov: Array) -> Array:
         """Encode a zero-mean covariance matrix ``cov`` into free-form parameters."""
         d = cov.shape[-1]
-        moment = self.pack(jnp.zeros(d, dtype=cov.dtype), cov)
-        return self.canon_to_free(self.moment_to_canon(moment))
+        return jnp.concatenate((
+            jnp.zeros(d, dtype=cov.dtype),
+            self._cov_to_prec_free(cov),
+        ))
 
     def free_to_cov(self, free: Array) -> Array:
         """Decode free-form parameters into a covariance matrix."""
-        _, cov = self.unpack(self.canon_to_moment(self.free_to_canon(free)))
-        return cov
+        canon = self.free_to_canon(free)
+        return canon.chol @ canon.chol.T
 
     # ---------------------------------------------------------------------
     # initialization
@@ -521,15 +526,8 @@ class MVN(Approx):
         diag = jnp.broadcast_to(jnp.asarray(scale, dtype=dtype), (d,))
         diag = jnp.maximum(diag, _EPS)
 
-        if self._layout.is_full:
-            cov = jnp.diag(diag)
-            chol = jnp.linalg.cholesky(cov + _EPS * jnp.eye(d, dtype=cov.dtype))
-            canon = MVNParam(loc=loc_arr, chol=chol)
-            return self.canon_to_free(canon)
-
-        chol_diag = jnp.sqrt(diag)
-        canon = MVNParam(loc=loc_arr, chol=jnp.diag(chol_diag))
-        return self.canon_to_free(canon)
+        chol = jnp.diag(jnp.sqrt(diag))
+        return self.canon_to_free(MVNParam(loc=loc_arr, chol=chol))
 
     # ---------------------------------------------------------------------
     # predictive moments

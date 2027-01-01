@@ -96,10 +96,11 @@ transition, evaluates the predictive moment at each point, and computes the
 weighted average. The process-noise moment is part of the predictive-moment
 operation, not the point-selection policy.
 
-#### Monte Carlo default
+#### Monte Carlo policy (base `Approx` default; opt-in for `MVN`)
 
-The default policy draws independent samples from the distribution represented
-by `moment` and assigns uniform weights:
+The base `Approx.transition_points` policy—and `MVN(use_sigma_points=False)`—draws
+independent samples from the distribution represented by `moment` and assigns
+uniform weights:
 
 $$
 z_i \sim q(z),
@@ -333,14 +334,17 @@ In this codebase, inference-mode semantics are:
   natural parameters `λ_t = λ̆_t + b_t` (with strictly future `b_t`, `b_{T-1} = 0`),
   and predictive moments `moment_p` propagated in parallel from the reconstructed
   smoothing posterior `moment[:-1]` so the ELBO KL pairs `π_t` with
-  `E_{π_{t-1}}[p(z_t | z_{t-1})]`. When transition propagation is stochastic
-  (e.g. Monte Carlo via `MVN(use_sigma_points=False)`), each parallel
-  prediction step reuses the exact per-step propagation key consumed by the
-  filtering recursion at that time step. This common-random-number coupling
-  ensures that with zero sites the reconstructed predictions reproduce the
-  filtering predictions instead of injecting independent Monte Carlo noise
-  into the KL term; deterministic sigma points ignore keys, so their
-  predictions are unaffected.
+  `E_{π_{t-1}}[p(z_t | z_{t-1})]`. Both the filtering recursion and the
+  parallel prediction split the **same** base key into `T - 1` per-step keys
+  (`jax.random.split(key, T - 1)`), and step `t` consumes subkey `t` in both
+  paths. When transition propagation is stochastic (e.g. Monte Carlo via
+  `MVN(use_sigma_points=False)`), this unified pre-split key schedule reuses
+  the exact per-step propagation key consumed by filtering. This
+  common-random-number coupling makes zero-site causal `nature` and `moment`
+  outputs match `filter` exactly and `moment_p` match up to float32
+  `vmap`-vs-`scan` reduction roundoff, instead of injecting independent Monte
+  Carlo noise into the KL term; deterministic sigma points ignore keys, so
+  their predictions are unaffected.
 
 ### Practical Mode API
 
@@ -362,8 +366,8 @@ with shapes `(N, T, param_dim)`, `(N, T, param_dim)`, `(N, T, param_dim)`.
 `mode="nofilt"` bypasses the sequential filtering recursion. A user-defined
 encoder maps each observation to a latent point estimate. The framework wraps
 the estimate as a small-covariance approximation, computes dynamics predictions
-in parallel, and uses the same three-value forward contract as the filtering
-modes:
+in parallel using the same pre-split key schedule, and uses the same
+three-value forward contract as the filtering modes:
 
 ```python
 natural, moment, predictive_moment = model(t, y, u, c, key=key)
@@ -380,11 +384,14 @@ representations such as PCA or autoencoders, but the semantics are general.
 
 ```
 while not converged:
-    # Backward pass: encode observations
-    for t = T to 1:
+    # Backward pass: encode observations into strictly future sites
+    for t = 1 to T:
         α_t = NN(y_t)
-        β_t = S2S(β_{t+1}, α_t)
+    b_T = 0
+    for t = T-1 down to 1:
+        b_t = S2S(b_{t+1}, α_{t+1})   # b_t ↔ paper β_{t+1}, summarizes α_{t+1:T}
         k_t = a_t + b_t;  K_t = [A_t, B_t]
+    k_T = a_T;  K_T = [A_T, 0]
 
     # Forward pass: variational filtering (Algorithm 2)
     z_{1:T}, m_{1:T}, m̄_{1:T}, Υ_{1:T} = filter(k_{1:T}, K_{1:T})

@@ -235,6 +235,7 @@ def main():
             "model": "GLM",
             "likelihood": "Gaussian",
             "cov": [float(args.sigma_obs**2)] * args.obs_dim,
+            "noise_init": "configured",
             "norm_readout": False,
             "dropout": 0.0,
         },
@@ -270,7 +271,7 @@ def main():
         # training -- f's gradient is then scaled by a fixed 1/Q, not a
         # shrinking one, so this isolates "does f learn better without a
         # moving, damping Q" from the accumulated epoch-local trainer path
-        # used by the automatic MAP-Q comparison below.
+        # used by the automatic exact-EM Q comparison below.
         trained = train(model, train_data, conf=trainer_conf, on_epoch_end=combined_cb)
         if use_mstep:
             q_diag_final = mstep_transition_diag(
@@ -335,6 +336,7 @@ def main():
                 "learning_rate": 1e-3,
                 "max_epoch": epochs_per_round,
                 "batch_size": args.batch_size,
+                "model_transformations": [{"name": "gaussian_observation"}],
                 "freeze_paths": ["noise"],
             })
             model = train(model, train_data, conf=trainer_conf)
@@ -451,7 +453,7 @@ def main():
     print("\n=== Summary ===")
     header = (
         f"{'metric':<20}{'A (joint)':<20}{'B (mstep)':<20}"
-        f"{'C (prototype alt. EM)':<25}{'D (epoch MAP-Q)':<22}"
+        f"{'C (prototype alt. EM)':<25}{'D (exact-EM Q)':<22}"
     )
     print(header)
     print(

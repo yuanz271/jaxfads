@@ -17,6 +17,11 @@ from jax import random as jrnd
 
 from .base import Approx, Observation
 from .constraints import _EPS, _MIN_VARIANCE, constrain_positive, unconstrain_positive
+from ._obs_init import (
+    _READOUT_INIT as _READOUT_INIT,
+    estimate_gaussian_obs_cov as estimate_gaussian_obs_cov,
+    register_readout_init as register_readout_init,
+)
 from .distributions.mvn import MVN
 from .nn import StationaryLinear, VariantBiasLinear
 
@@ -37,293 +42,20 @@ def quadratic_diag(C: Array, cov_z: Array) -> Array:
         )
 
 
-# ---------------------------------------------------------------------------
-# Readout initializer registry
-# ---------------------------------------------------------------------------
+def gaussian_sq_error(t, y, mean, cov, readout):
+    """Expected squared Gaussian observation residual.
 
-_READOUT_INIT: dict[str, Callable[[Array, Any, Any], tuple[Array | None, Array]]] = {}
-
-
-def register_readout_init(name: str) -> Callable:
+    Computes ``(y - mean_y)² + diag(C cov Cᵀ)`` where
+    ``mean_y = C mean + b_t`` and ``C = readout.weight``. Supports a single
+    time step (``mean`` shape ``(latent_dim,)``) and batched ``(N, T, ...)``
+    inputs with a single ``quadratic_diag`` call.
     """
-    Register a readout initializer by name.
-
-    The decorated function must have signature
-    ``(y: Array, conf, likelihood=None) -> (C | None, bias)`` where *C* is
-    the weight matrix (or ``None`` to leave weights unchanged), *bias* is
-    the readout bias in observation space, and *likelihood* is the
-    initialized likelihood instance. ``GLM.initialize`` maps both *weight*
-    and *bias* through the likelihood's link (via ``likelihood.link_weight``
-    and ``likelihood.link``) before setting them on the readout.
-
-    Parameters
-    ----------
-    name : str
-        Key used to look up the initializer from configuration
-        (``obs_conf.readout_init``).
-
-    Returns
-    -------
-    Callable
-        Decorator that registers the function.
-
-    Examples
-    --------
-    >>> @register_readout_init("pca")
-    ... def _pca_init(y, conf, likelihood=None):
-    ...     ...
-    ...     return C_pca, mean_y
-    """
-
-    def decorator(fn: Callable) -> Callable:
-        _READOUT_INIT[name] = fn
-        return fn
-
-    return decorator
-
-
-def _masked_mean(
-    x: Array, mask: Array, axis: int | tuple[int, ...] = (0, 1)
-) -> tuple[Array, Array]:
-    count = jnp.sum(mask, axis=axis)
-    mean = jnp.sum(jnp.where(mask, x, 0.0), axis=axis) / jnp.maximum(count, 1)
-    return mean, count
-
-
-def _init_bias(y: Array, n_steps: int) -> Array:
-    """Compute mean bias from observations, ignoring non-finite missing entries.
-
-    Parameters
-    ----------
-    y : Array, shape (N, T, obs_dim)
-        Observations.
-    n_steps : int
-        Number of time-variant bias steps.  When ``> 0`` a per-step
-        mean is returned (for :class:`VariantBiasLinear`), falling back to
-        the channel grand mean at steps with no finite observations; otherwise
-        the grand mean is returned (for :class:`StationaryLinear`).
-        When ``> 0``, ``y.shape[1]`` must equal ``n_steps``.
-
-    Returns
-    -------
-    Array
-        Bias of shape ``(obs_dim,)`` (stationary) or
-        ``(T, obs_dim)`` (time-variant).
-    """
-    valid = jnp.isfinite(y)
-    grand_mean, _ = _masked_mean(y, valid, axis=(0, 1))
-    if n_steps > 0:
-        step_mean, step_count = _masked_mean(y, valid, axis=0)
-        return jnp.where(step_count > 0, step_mean, grand_mean[None, :])
-    return grand_mean
-
-
-def estimate_gaussian_obs_cov(y: Array) -> tuple[Array, Array]:
-    """Estimate diagonal Gaussian observation noise variance directly from data.
-
-    Uses a model-free lag-1/2 autocovariance nugget estimator for ``T >= 3``
-    (extrapolating signal autocovariance linearly from lags 1 and 2 back to lag
-    0), falling back to the Rice first-difference estimator when lag-2 pairs
-    are unavailable. For ``T == 2`` it returns the Rice first-difference
-    estimator directly. Non-finite missing entries are handled via masking.
-
-    Parameters
-    ----------
-    y : Array, shape (N, T, obs_dim)
-        Observation sequences.
-
-    Returns
-    -------
-    r_est : Array, shape (obs_dim,)
-        Estimated per-channel observation noise variances. Entries for
-        unsupported channels are not guaranteed to be meaningful and must be
-        ignored by callers.
-    supported : Array, shape (obs_dim,), dtype bool
-        Per-channel validity mask indicating whether at least one finite
-        adjacent pair was available (the minimum requirement for the
-        estimator). Channels with ``supported == False`` have no valid
-        estimate and should retain their current variance.
-    """
-    valid = jnp.isfinite(y)
-    y_safe = jnp.where(valid, y, 0.0)
-    mean_y, _ = _masked_mean(y_safe, valid)
-    yc = jnp.where(valid, y_safe - mean_y[None, None, :], 0.0)
-    var_y, _ = _masked_mean(yc**2, valid)
-
-    v1 = valid[:, :-1, :] & valid[:, 1:, :]
-    r_diff, c1 = _masked_mean(0.5 * (y_safe[:, 1:, :] - y_safe[:, :-1, :]) ** 2, v1)
-    supported = c1 > 0
-
-    if y.shape[1] >= 3:
-        g1, _ = _masked_mean(yc[:, :-1, :] * yc[:, 1:, :], v1)
-        v2 = valid[:, :-2, :] & valid[:, 2:, :]
-        g2, c2 = _masked_mean(yc[:, :-2, :] * yc[:, 2:, :], v2)
-        sig_var = jnp.maximum(2.0 * g1 - g2, 0.0)
-        r_nugget = jnp.clip(var_y - sig_var, 0.05 * r_diff, var_y)
-        r_est = jnp.where(c2 > 0, r_nugget, r_diff)
+    if mean.ndim == 3:
+        t = jnp.broadcast_to(t, mean.shape[:2])
+        mean_y = jax.vmap(jax.vmap(readout))(t, mean)
     else:
-        r_est = r_diff
-
-    return r_est, supported
-
-
-def _pairwise_sample_covariance(y_centered: Array) -> Array:
-    """Pairwise-deletion sample covariance with overlap-specific means.
-
-    Non-finite entries are treated as missing. Each pair of channels is
-    centred by the mean over its finite overlap, and centered residual
-    products are accumulated directly via a row-wise scan. This avoids
-    subtracting large ``O(mean^2)`` second-moment terms and keeps extra
-    memory at ``O(obs_dim^2)``.
-
-    Pairwise deletion can produce an indefinite covariance matrix under
-    uneven missingness; callers should handle negative eigenvalues.
-    """
-    y_flat = y_centered.reshape(-1, y_centered.shape[-1])
-    valid = jnp.isfinite(y_flat)
-    y_safe = jnp.where(valid, y_flat, 0.0)
-    v = valid.astype(y_safe.dtype)
-    pair_counts = v.T @ v
-    # Pair-specific overlap means, indexed as mean_i[i, j] = mean of channel i
-    # over rows where both i and j are finite, and mean_j = mean_i.T.
-    overlap_sum_y = y_safe.T @ v
-    safe_counts = jnp.maximum(pair_counts, 1.0)
-    mean_i = overlap_sum_y / safe_counts
-    mean_j = overlap_sum_y.T / safe_counts
-
-    def _accumulate(acc, row):
-        y_row, valid_row = row
-        residual_i = y_row[:, None] - mean_i
-        residual_j = y_row[None, :] - mean_j
-        pair_valid = valid_row[:, None] & valid_row[None, :]
-        return acc + jnp.where(pair_valid, residual_i * residual_j, 0.0), None
-
-    centered_cross, _ = jax.lax.scan(
-        _accumulate, jnp.zeros_like(mean_i), (y_safe, valid)
-    )
-    return jnp.where(
-        pair_counts > 1,
-        centered_cross / jnp.maximum(pair_counts - 1.0, 1.0),
-        0.0,
-    )
-
-
-def _fa_weight(
-    y_centered: Array, latent_dim: int, obs_noise_var: float | Array
-) -> Array:
-    """Estimate Factor Analysis loading matrix from centred data.
-
-    Non-finite entries in ``y_centered`` are treated as missing. The sample
-    covariance is estimated pairwise: each entry uses the finite overlap of
-    its two channels, with its own overlap mean and count, so uneven missingness
-    does not leak global centring into the covariance.
-
-    Parameters
-    ----------
-    y_centered : Array, shape (N, T, obs_dim) or (N*T, obs_dim)
-        Observations with bias removed.
-    latent_dim : int
-        Number of latent dimensions (columns of the loading matrix).
-    obs_noise_var : float or Array
-        Observation noise variance to subtract (scalar for isotropic noise, or
-        shape ``(obs_dim,)`` for diagonal per-channel noise). Use ``0.0`` to
-        degrade gracefully to PCA.
-
-    Returns
-    -------
-    Array, shape (obs_dim, latent_dim)
-        Loading matrix with sign disambiguation via skewness.
-    """
-    y_flat = y_centered.reshape(-1, y_centered.shape[-1])
-    valid = jnp.isfinite(y_flat)
-    y_safe = jnp.where(valid, y_flat, 0.0)
-    cov_y = _pairwise_sample_covariance(y_centered)
-    counts = jnp.sum(valid, axis=0)
-    noise_arr = jnp.broadcast_to(
-        jnp.asarray(obs_noise_var, dtype=cov_y.dtype), (cov_y.shape[0],)
-    )
-    noise_diag = jnp.where(counts > 1, noise_arr, 0.0)
-    cov_signal = cov_y.at[jnp.diag_indices(cov_y.shape[0])].add(-noise_diag)
-
-    eigvals, eigvecs = jnp.linalg.eigh(cov_signal)
-    eigvals = eigvals[::-1]
-    eigvecs = eigvecs[:, ::-1]
-
-    top_vals = jnp.maximum(eigvals[:latent_dim], 0.0)
-    C_fa = eigvecs[:, :latent_dim] * jnp.sqrt(top_vals)  # (obs_dim, latent_dim)
-
-    # Sign disambiguation via skewness
-    z_proj = y_safe @ C_fa
-    signs = jnp.sign(jnp.sum(z_proj**3, axis=0))
-    signs = jnp.where(signs == 0, 1.0, signs)
-    return C_fa * signs
-
-
-def _resolve_obs_noise_var(conf: Any, likelihood: Any = None) -> float | Array:
-    """Resolve observation noise variance for readout initialization.
-
-    Resolution chain:
-    ``readout_init_conf.obs_noise_var`` → ``likelihood.cov()`` → ``conf.cov`` → ``0.0``.
-
-    Parameters
-    ----------
-    conf : DictConfig
-        Observation configuration.
-    likelihood : Any, optional
-        Initialized likelihood instance. When present and exposing ``cov()``,
-        its estimated noise variance is preferred over ``conf.cov``.
-
-    Returns
-    -------
-    float or Array
-        Scalar or per-channel ``(obs_dim,)`` observation noise variance.
-    """
-    init_conf = conf.get("readout_init_conf", None)
-    if init_conf is not None and init_conf.get("obs_noise_var", None) is not None:
-        arr = jnp.asarray(init_conf.obs_noise_var)
-        return float(arr) if arr.ndim == 0 else arr
-    cov_fn = getattr(likelihood, "cov", None)
-    if cov_fn is not None:
-        return cov_fn()
-    if conf.get("cov", None) is not None:
-        arr = jnp.asarray(conf.cov)
-        return float(arr) if arr.ndim == 0 else arr
-    return 0.0
-
-
-@register_readout_init("fa")
-def _fa_init(y: Array, conf: Any, likelihood: Any = None) -> tuple[Array, Array]:
-    """Factor Analysis readout initializer.
-
-    Estimates the loading matrix *C* and bias *b* in two stages:
-
-    1. **Bias** — per-step or grand mean of the observations.
-    2. **Weight** — eigendecomposition of the signal covariance after
-       subtracting isotropic or per-channel diagonal observation noise.
-
-    The ``obs_noise_var`` is resolved via :func:`_resolve_obs_noise_var`.
-
-    Parameters
-    ----------
-    y : Array, shape (N, T, obs_dim)
-        Observations.
-    conf : DictConfig
-        Observation configuration (``obs_conf``).
-    likelihood : Any, optional
-        Initialized likelihood instance.
-
-    Returns
-    -------
-    C : Array, shape (obs_dim, latent_dim)
-        Factor Analysis loading matrix.
-    bias : Array
-        Mean observations — shape ``(obs_dim,)`` or ``(T, obs_dim)``.
-    """
-    bias = _init_bias(y, conf.get("n_steps", 0))
-    y_centered = y - bias
-    noise_var = _resolve_obs_noise_var(conf, likelihood)
-    C = _fa_weight(y_centered, conf.latent_dim, noise_var)
-    return C, bias
+        mean_y = readout(t, mean)
+    return (y - mean_y) ** 2 + quadratic_diag(readout.weight, cov)
 
 
 def make_readout(conf, key: Array) -> StationaryLinear | VariantBiasLinear:
@@ -632,6 +364,7 @@ __all__ = [
     "Observation",
     "Poisson",
     "estimate_gaussian_obs_cov",
+    "gaussian_sq_error",
     "make_readout",
     "quadratic_diag",
     "register_likelihood",
@@ -810,6 +543,11 @@ class Gaussian(eqx.Module, strict=True):
     def _broadcast_cov(self, cov: Array) -> Array:
         return jnp.broadcast_to(jnp.asarray(cov), (self.conf.observation_dim,))
 
+    def _configured_cov(self) -> Array:
+        return self._broadcast_cov(
+            self.conf.get("cov", jnp.ones(self.conf.observation_dim))
+        )
+
     def __init__(self, conf, key):  # pyright: ignore[reportMissingSuperCall]
         self.conf = conf
         noise_init = conf.get("noise_init", "estimate")
@@ -818,8 +556,7 @@ class Gaussian(eqx.Module, strict=True):
                 f"Unknown noise_init '{noise_init}'. Expected one of "
                 f"{sorted(_NOISE_INIT_MODES)}."
             )
-        cov = self._broadcast_cov(conf.get("cov", jnp.ones(conf.observation_dim)))
-        self.unconstrained_cov = self._cov_to_free(cov)
+        self.unconstrained_cov = self._cov_to_free(self._configured_cov())
 
     @staticmethod
     def link(y: Array) -> Array:
@@ -865,10 +602,7 @@ class Gaussian(eqx.Module, strict=True):
         """
         del t, u, c
         if self.conf.get("noise_init", "estimate") == "configured":
-            configured_cov = jnp.array(
-                self.conf.get("cov", jnp.ones(self.conf.observation_dim))
-            )
-            return self.with_cov(configured_cov)
+            return self.with_cov(self._configured_cov())
         if y.shape[1] < 2:
             return self
         r_est, supported = estimate_gaussian_obs_cov(y)
@@ -951,10 +685,7 @@ class Gaussian(eqx.Module, strict=True):
         """Compute exact analytic Gaussian ``E_q[log p(y | z)]`` from ``(mean, cov)``."""
         valid = jnp.isfinite(y)
         y_safe = jnp.where(valid, y, 0.0)
-        mean_y = readout(t, mean)
-        C = readout.weight  # (d, m): d = observation_dim, m = latent_dim
         r = self.cov()  # (d,)
-        cvc = quadratic_diag(C, cov)  # (d,) = diag(C @ cov @ C.T)
-        sq_err = (y_safe - mean_y) ** 2 + cvc
+        sq_err = gaussian_sq_error(t, y_safe, mean, cov, readout)
         per_dim = -0.5 * (jnp.log(2.0 * jnp.pi * r) + sq_err / r)
         return jnp.sum(jnp.where(valid, per_dim, 0.0))

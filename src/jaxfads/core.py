@@ -191,6 +191,17 @@ class Mode(StrEnum):
     NOFILT = auto()
 
 
+def _noise_moment(model) -> Array:
+    """Decode transition-noise free parameters to moment form."""
+    approx = model.approx
+    return approx.canon_to_moment(approx.free_to_canon(model.noise))
+
+
+def _prior_moment(model) -> Array:
+    """Initial-state prior natural parameters in moment form."""
+    return model.approx.natural_to_moment(model.prior_natural())
+
+
 def _site_filter(
     model,
     key: Array,
@@ -229,13 +240,6 @@ def _site_filter(
         Filtered moment parameters for each time step.
     moment_p : Array, shape (T, param_dim)
         Predicted moment parameters from dynamics.
-    propagation_keys : Array, shape (T - 1, ...)
-        Per-step PRNG keys consumed by the prediction propagation from
-        ``t - 1`` to ``t`` (empty when ``T <= 1``).
-    The recursion returns only natural, posterior-moment, and
-    predictive-moment arrays plus the propagation keys used by causal
-    reconstruction. Trainer-side M-step policies derive any required
-    statistics from those outputs.
 
     Notes
     -----
@@ -244,45 +248,44 @@ def _site_filter(
     1. Prediction: p(z_t | y_{1:t-1}) from dynamics
     2. Update: p(z_t | y_{1:t}) ∝ p(z_t | y_{1:t-1}) p(y_t | z_t)
 
-    Uses natural parameter representation for numerical stability.
+    Uses natural parameter representation for numerical stability. Per-step
+    propagation keys are pre-split from ``key`` into ``T - 1`` subkeys so the
+    scan and the parallel predictive-moment path consume the same key
+    schedule.
     """
     approx = model.approx
     nature_p_1 = model.prior_natural()
+    moment_p_1 = approx.natural_to_moment(nature_p_1)
 
-    noise = approx.canon_to_moment(approx.free_to_canon(model.noise))
+    noise = _noise_moment(model)
     f = model.transition
     mc_size = model.conf.mc_size
 
     nature_f_1 = nature_p_1 + site_natural[0]
 
-    def ff(carry, obs):
-        key, nature_tm1 = carry
-        key, ky = jrnd.split(key)
-        site_t, u_tm1, c_tm1 = obs
+    def ff(nature_tm1, obs):
+        key_t, site_t, u_tm1, c_tm1 = obs
         moment_tm1 = approx.natural_to_moment(nature_tm1)
         moment_p_t = expected_predictive_moment(
-            ky, moment_tm1, u_tm1, c_tm1, f, noise, approx, mc_size
+            key_t, moment_tm1, u_tm1, c_tm1, f, noise, approx, mc_size
         )
         nature_p_t = approx.moment_to_natural(moment_p_t)
         nature_t = nature_p_t + site_t
-        return (key, nature_t), (moment_p_t, nature_t, ky)
+        return nature_t, (moment_p_t, nature_t)
 
-    key, ky = jrnd.split(key)
+    keys = jrnd.split(key, site_natural.shape[0] - 1)
     scan_body = eqx.filter_checkpoint(ff)
-    _, (moment_p, nature_f, propagation_keys) = scan(
+    _, (moment_p, nature_f) = scan(
         scan_body,
-        init=(ky, nature_f_1),
-        xs=(site_natural[1:], u[:-1], c[:-1]),  # t = 2 ... T+1
+        init=nature_f_1,
+        xs=(keys, site_natural[1:], u[:-1], c[:-1]),  # t = 2 ... T
     )
     nature_f = jnp.vstack((nature_f_1, nature_f))  # 1...T
 
     moment_f = jax.vmap(approx.natural_to_moment)(nature_f)
-    moment_p = jnp.vstack((
-        approx.natural_to_moment(nature_p_1),
-        moment_p,
-    ))  # prediction of t=1 is the prior
+    moment_p = jnp.vstack((moment_p_1, moment_p))  # prediction of t=1 is the prior
 
-    return nature_f, moment_f, moment_p, propagation_keys
+    return nature_f, moment_f, moment_p
 
 
 def filter(
@@ -299,8 +302,7 @@ def filter(
     This returns filtering natural/moment parameters, predictive moments,
     and three inference arrays; M-step policies derive statistics from them.
     """
-    nature_f, moment_f, moment_p, _ = _site_filter(model, key, _t, alpha, u, c)
-    return nature_f, moment_f, moment_p
+    return _site_filter(model, key, _t, alpha, u, c)
 
 
 def smooth(
@@ -315,20 +317,19 @@ def smooth(
     """
     Smoothing-side recursion using additive natural sites ``alpha + beta``.
     """
-    nature_f, moment_f, moment_p, _ = _site_filter(model, key, _t, alpha + beta, u, c)
-    return nature_f, moment_f, moment_p
+    return _site_filter(model, key, _t, alpha + beta, u, c)
 
 
 def _parallel_predictive_moments(
     model,
-    keys: Array,
+    key: Array,
     moment: Array,
     u: Array,
     c: Array,
 ) -> Array:
     """Compute one-step predictive moments in parallel from posterior moments."""
     approx = model.approx
-    noise = approx.canon_to_moment(approx.free_to_canon(model.noise))
+    noise = _noise_moment(model)
     step = partial(
         expected_predictive_moment,
         f=model.transition,
@@ -336,8 +337,9 @@ def _parallel_predictive_moments(
         approx=approx,
         mc_size=model.conf.mc_size,
     )
+    keys = jrnd.split(key, moment.shape[0] - 1)
     moment_p_rest = jax.vmap(step)(keys, moment[:-1], u[:-1], c[:-1])
-    moment_p_1 = approx.natural_to_moment(model.prior_natural())[None]
+    moment_p_1 = _prior_moment(model)[None]
     return jnp.vstack((moment_p_1, moment_p_rest))
 
 
@@ -362,20 +364,20 @@ def causal(
     and propagates predictive moments ``moment_p`` in parallel from the
     reconstructed smoothing posterior ``moment[:-1]`` so the ELBO KL term
     pairs ``moment[t]`` with the predictive distribution of ``moment[t-1]``.
-    When the approximation draws stochastic points (e.g. Monte Carlo with
-    ``use_sigma_points=False``), the parallel prediction reuses the exact
-    per-step propagation keys consumed by the filtering recursion. This
-    common-random-number coupling makes zero-site causal predictions match
-    the filtering predictive moments (and the zero-beta posterior) instead
-    of injecting independent sampling noise into the KL term.
+    The filtering recursion and the parallel prediction both split the same
+    base ``key`` into ``T - 1`` per-step keys, so when the approximation draws
+    stochastic points (e.g. Monte Carlo with ``use_sigma_points=False``) each
+    parallel step reuses the exact key consumed by filtering at that step.
+    This common-random-number coupling makes zero-site causal predictive
+    moments match the filtering predictions up to float32 ``vmap``-vs-``scan``
+    reduction roundoff and makes the zero-beta posterior match the filter
+    posterior exactly, instead of injecting independent sampling noise into
+    the KL term.
     """
-    key_filt, _ = jrnd.split(key)
-    check_nature, _, _, propagation_keys = _site_filter(
-        model, key_filt, _t, alpha, u, c
-    )
+    check_nature, _, _ = filter(model, key, _t, alpha, u, c)
     nature = check_nature + beta
     moment = jax.vmap(model.approx.natural_to_moment)(nature)
-    moment_p = _parallel_predictive_moments(model, propagation_keys, moment, u, c)
+    moment_p = _parallel_predictive_moments(model, key, moment, u, c)
     return nature, moment, moment_p
 
 
@@ -397,135 +399,5 @@ def nofilt(
     """
     nature = alpha
     moment = jax.vmap(model.approx.natural_to_moment)(nature)
-    keys = jrnd.split(key, moment.shape[0] - 1)
-    moment_p = _parallel_predictive_moments(model, keys, moment, u, c)
+    moment_p = _parallel_predictive_moments(model, key, moment, u, c)
     return nature, moment, moment_p
-
-
-# NOTE: _bismooth() requires model.backward (a callable reverse dynamics) which is
-# not yet implemented on XFADS.  Do not call until backward dynamics are added.
-def _bismooth(
-    model,
-    key: Array,
-    _t: Array,
-    alpha: Array,
-    u: Array,
-    c: Array,
-) -> tuple[Array, Array, Array]:
-    """
-    Bidirectional filtering for improved state smoothing in XFADS.
-
-    Implements bidirectional variational inference by combining forward
-    and backward information. Uses parameterized inverse dynamics to
-    propagate information backward in time, resulting in better posterior
-    approximations compared to forward filtering alone.
-
-    Parameters
-    ----------
-    model : XFADS
-        The XFADS model containing forward/backward dynamics.
-    key : Array
-        JAX random number generator key for stochastic operations.
-    _t : Array, shape (T,)
-        Time steps for the sequence (unused in current implementation).
-    alpha : Array, shape (T, param_dim)
-        Information updates from observations in natural parameter form.
-    u : Array, shape (T, input_dim)
-        External control/input signals.
-    c : Array, shape (T, covariate_dim)
-        Time-varying covariates.
-
-    Returns
-    -------
-    nature_s : Array, shape (T, param_dim)
-        Smoothed natural parameters combining forward and backward passes.
-    moment_s : Array, shape (T, param_dim)
-        Smoothed moment parameters.
-    moment_p : Array, shape (T, param_dim)
-        Predicted moment parameters under smoothing distribution.
-
-    Notes
-    -----
-    The bidirectional combination follows:
-
-    q(z_t|y_{1:T}) = q(z_t|y_{1:t}) q(z_t|y_{t+1:T}) / p(z_t)
-
-    In natural parameters:
-    η_s[t] = η_f[t] + η_b[t] - η_0
-
-    where η_f, η_b, η_0 are forward, backward, and prior natural parameters.
-
-    References
-    ----------
-    Dowling et al. (2023). Linear Time GPs for Inferring Latent Trajectories
-        from Neural Spike Trains. https://arxiv.org/abs/2306.01802.
-        Equations (21-23).
-    """
-    mc_size = model.conf.mc_size
-    approx = model.approx
-    nature_prior = model.prior_natural()
-
-    noise = approx.canon_to_moment(approx.free_to_canon(model.noise))
-
-    natural_to_moment = jax.vmap(approx.natural_to_moment)
-    expected_moment_forward = partial(
-        expected_predictive_moment,
-        f=model.transition,
-        noise=noise,
-        approx=approx,
-        mc_size=mc_size,
-    )
-    expected_moment_backward = partial(
-        expected_predictive_moment,
-        f=model.backward,
-        noise=noise,
-        approx=approx,
-        mc_size=mc_size,
-    )
-
-    nature_f_1 = nature_prior + alpha[0]
-
-    def ff(carry, obs, expected_moment):
-        key, nature_f_tm1 = carry
-        key_tp1, key_t = jrnd.split(key)
-        update_obs_t, u, c = obs
-        moment_f_tm1 = approx.natural_to_moment(nature_f_tm1)
-        moment_p_t = expected_moment(key_t, moment_f_tm1, u, c)
-        nature_p_t = approx.moment_to_natural(moment_p_t)
-        nature_f_t = nature_p_t + update_obs_t
-        return (key_tp1, nature_f_t), (moment_p_t, nature_p_t, nature_f_t)
-
-    # Forward
-    key, forward_key = jrnd.split(key)
-    _, (_, _, nature_f) = scan(
-        partial(ff, expected_moment=expected_moment_forward),
-        init=(forward_key, nature_f_1),
-        xs=(alpha[1:], u[:-1], c[:-1]),  # t = 2 ... T+1
-    )
-    nature_f = jnp.vstack((nature_f_1, nature_f))  # 1...T
-
-    ## Backward
-    key, ky = jrnd.split(key)
-    (_, nature_b_Tp1), _ = ff(
-        (ky, nature_f[-1]),
-        (jnp.zeros_like(nature_prior), u[-1], c[-1]),
-        expected_moment_forward,
-    )
-
-    key, backward_key = jrnd.split(key)
-    _, (_, nature_p_b, _) = scan(
-        partial(ff, expected_moment=expected_moment_backward),
-        init=(backward_key, nature_b_Tp1),
-        xs=(alpha, u, c),
-        reverse=True,
-    )
-
-    nature_s = nature_f + nature_p_b - jnp.expand_dims(nature_prior, axis=0)
-    moment_s = natural_to_moment(nature_s)
-
-    # expectation should be under smoothing distribution
-    keys = jrnd.split(key, jnp.size(moment_s, 0))
-    moment_p = jax.vmap(expected_moment_forward)(keys, moment_s, u, c)
-    moment_p = jnp.vstack((approx.natural_to_moment(nature_prior), moment_p[:-1]))
-
-    return nature_s, moment_s, moment_p

@@ -128,6 +128,43 @@ def test_free_from_kw(dim, rank):
 
 
 @pytest.mark.parametrize("dim,rank", _RANK_CASES)
+def test_free_to_cov_and_cov_to_free_roundtrip(dim, rank):
+    """cov_to_free encodes zero-mean precision free params; free_to_cov decodes."""
+    mvn = MVN(dim=dim, rank=rank)
+    cov = _random_cov(jrnd.key(1), dim, rank)
+    free = mvn.cov_to_free(cov)
+
+    expected_size = dim + dim * dim if rank > 0 else 2 * dim
+    chex.assert_shape(free, (expected_size,))
+    chex.assert_trees_all_close(free[:dim], jnp.zeros(dim), atol=0.0)
+    cov_rec = mvn.free_to_cov(free)
+    chex.assert_shape(cov_rec, (dim, dim))
+    chex.assert_trees_all_close(cov_rec, cov, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("dim,rank", _RANK_CASES)
+@pytest.mark.parametrize("scale", [0.01, 2.0])
+def test_free_from_kw_free_to_cov_scale_accuracy(dim, rank, scale):
+    """free_to_cov(free_from_kw(scale)) recovers scale * I directly."""
+    mvn = MVN(dim=dim, rank=rank)
+    cov = mvn.free_to_cov(mvn.free_from_kw(scale=scale))
+    chex.assert_trees_all_close(cov, scale * jnp.eye(dim), rtol=1e-4, atol=1e-6)
+
+
+def test_cov_to_free_singular_rank1_full_stays_finite():
+    """Rank-1 singular full covariance encodes/decodes without non-finite values."""
+    mvn = MVN(dim=2, rank=2)
+    v = jnp.array([1.0, -0.5])
+    cov = jnp.outer(v, v)
+    free = mvn.cov_to_free(cov)
+    chex.assert_tree_all_finite(free)
+    cov_rec = mvn.free_to_cov(free)
+    chex.assert_shape(cov_rec, (2, 2))
+    chex.assert_tree_all_finite(cov_rec)
+    chex.assert_trees_all_close(cov_rec, cov_rec.T, rtol=0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize("dim,rank", _RANK_CASES)
 def test_predictive_moment_matches_closed_form(dim, rank):
     mvn = MVN(dim=dim, rank=rank)
     z = jrnd.normal(jrnd.key(0), (dim,))

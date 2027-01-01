@@ -8,6 +8,7 @@ from jax import random as jrnd
 from omegaconf import OmegaConf
 
 from jaxfads import XFADS
+from jaxfads._obs_init import _fa_weight, _pairwise_sample_covariance
 from jaxfads.base import Observation
 from jaxfads.constraints import _EPS
 from jaxfads.distributions import MVN
@@ -15,8 +16,6 @@ from jaxfads.observations import (
     _LIKELIHOODS,
     GLM,
     Gaussian,
-    _fa_weight,
-    _pairwise_sample_covariance,
     estimate_gaussian_obs_cov,
     quadratic_diag,
     register_likelihood,
@@ -465,6 +464,78 @@ def test_fa_weight_pairwise_covariance_matches_complete_data_sample_cov():
     chex.assert_trees_all_close(C @ C.T, sample_cov, rtol=1e-4, atol=1e-3)
 
 
+def test_fa_weight_zero_pads_when_latent_dim_exceeds_obs_dim():
+    """FA loading matrix has shape (obs_dim, latent_dim) with zero extra columns."""
+    y = jrnd.normal(jrnd.key(80), (16, 5, 2))
+    y_centered = y - jnp.mean(y, axis=(0, 1))
+    C = _fa_weight(y_centered, latent_dim=4, obs_noise_var=0.0)
+    chex.assert_shape(C, (2, 4))
+    chex.assert_tree_all_finite(C)
+    chex.assert_trees_all_close(C[:, 2:], jnp.zeros((2, 2)), atol=0.0, rtol=0.0)
+
+    y_flat = y_centered.reshape(-1, 2)
+    sample_cov = y_flat.T @ y_flat / (y_flat.shape[0] - 1)
+    chex.assert_trees_all_close(C[:, :2] @ C[:, :2].T, sample_cov, rtol=1e-4, atol=1e-3)
+
+
+def test_xfads_initialize_fa_pads_when_latent_dim_exceeds_observation_dim():
+    """XFADS.initialize handles latent_dim > observation_dim for Identity and HM."""
+    obs_dim, n_trials, n_steps = 2, 8, 6
+    data = make_sample_data(
+        n_trials=n_trials,
+        n_steps=n_steps,
+        observation_dim=obs_dim,
+        likelihood="Gaussian",
+        seed=17,
+    )
+
+    conf_identity = make_model_conf(
+        state_dim=5,
+        observation_dim=obs_dim,
+        dynamics="Identity",
+        integrator="Identity",
+        likelihood="Gaussian",
+        obs_cov=0.5,
+        readout_init="fa",
+        mc_size=2,
+        enc_conf={"dropout": None},
+        obs_conf={"noise_init": "configured"},
+    )
+    model_identity = XFADS(conf_identity, jrnd.key(0)).initialize(*data)
+    weight_identity = model_identity.observation.readout.weight
+    chex.assert_shape(weight_identity, (obs_dim, 5))
+    chex.assert_tree_all_finite(weight_identity)
+    chex.assert_trees_all_close(
+        weight_identity[:, obs_dim:], jnp.zeros((obs_dim, 3)), atol=0.0, rtol=0.0
+    )
+
+    kernels = [
+        {"sigma": 1.0, "rho": 0.5, "omega": 0.0, "order": 0},
+        {"sigma": 1.0, "rho": 0.5, "omega": 0.0, "order": 0},
+        {"sigma": 1.0, "rho": 0.5, "omega": 0.0, "order": 0},
+    ]
+    conf_hm = make_model_conf(
+        state_dim=3,
+        observation_dim=obs_dim,
+        dynamics="HidaMatern",
+        integrator="Identity",
+        likelihood="Gaussian",
+        obs_cov=0.5,
+        readout_init="fa",
+        mc_size=2,
+        dyn_conf={"dt": 0.04, "kernels": kernels},
+        enc_conf={"dropout": None},
+        obs_conf={"noise_init": "configured"},
+    )
+    model_hm = XFADS(conf_hm, jrnd.key(0)).initialize(*data)
+    weight_hm = model_hm.observation.readout.weight
+    chex.assert_shape(weight_hm, (obs_dim, 3))
+    chex.assert_tree_all_finite(weight_hm)
+    chex.assert_trees_all_close(
+        weight_hm[:, obs_dim:], jnp.zeros((obs_dim, 1)), atol=0.0, rtol=0.0
+    )
+
+
 def test_estimate_gaussian_obs_cov_returns_support_and_rice_fallbacks():
     """Estimator reports channel support and uses Rice when lag-2 is absent."""
     y = jnp.array([
@@ -489,6 +560,52 @@ def test_estimate_gaussian_obs_cov_t2_returns_rice_first_difference():
     r_est, supported = estimate_gaussian_obs_cov(y)
     assert bool(supported[0])
     chex.assert_trees_all_close(r_est, jnp.array([2.0]), atol=1e-6)
+
+
+def test_estimate_gaussian_obs_cov_t1_returns_zeros_unsupported():
+    """T < 2 has no adjacent pairs: zeros with unsupported mask."""
+    y = jnp.array([[[1.0, 2.0]]])
+    r_est, supported = estimate_gaussian_obs_cov(y)
+    chex.assert_trees_all_close(r_est, jnp.zeros(2), atol=0.0, rtol=0.0)
+    assert not bool(jnp.any(supported))
+
+
+def test_estimate_gaussian_obs_cov_ignores_isolated_outlier():
+    """An isolated finite 1e6 outlier does not enter adjacency-supported moments."""
+    key = jrnd.key(33)
+    n_trials, n_steps, obs_dim = 16, 6, 2
+    y = jrnd.normal(key, (n_trials, n_steps, obs_dim))
+    # Isolate trial 0 step 2 of channel 0 by making both temporal neighbors NaN.
+    y_base = (
+        y.at[0, 1, 0].set(jnp.nan).at[0, 2, 0].set(jnp.nan).at[0, 3, 0].set(jnp.nan)
+    )
+    r_base, supported_base = estimate_gaussian_obs_cov(y_base)
+    y_outlier = y_base.at[0, 2, 0].set(1e6)
+    r_outlier, supported_outlier = estimate_gaussian_obs_cov(y_outlier)
+
+    chex.assert_trees_all_equal(supported_base, supported_outlier)
+    chex.assert_trees_all_close(r_outlier, r_base, atol=0.0, rtol=0.0)
+    chex.assert_tree_all_finite(r_outlier)
+
+
+@pytest.mark.parametrize(
+    "values,expected",
+    [
+        # Sudden ramp then plateau: var_y - sig_var < 0.05 * r_diff, so the
+        # lower safe-clip floor is returned.
+        ([0.0, 100.0, 200.0, 200.0], 166.66667),
+        # Alternating sparse jump: var_y - sig_var == var_y, clamped at var_y.
+        ([0.0, 100.0, 0.0, 100.0], 2500.0),
+    ],
+)
+def test_estimate_gaussian_obs_cov_sparse_jump_clips_safely(values, expected):
+    """Sparse jumps stay finite and respect the safe clip bounds."""
+    y = jnp.array(values).reshape(1, len(values), 1)
+    r_est, supported = estimate_gaussian_obs_cov(y)
+    assert bool(supported[0])
+    chex.assert_tree_all_finite(r_est)
+    chex.assert_trees_all_close(r_est[0], jnp.asarray(expected), rtol=1e-4, atol=1e-3)
+    assert float(r_est[0]) <= float(jnp.var(y)) + 1e-3
 
 
 def test_gaussian_initialize_retains_current_cov_on_unsupported_channels():
@@ -528,13 +645,13 @@ def test_gaussian_noise_init_validation():
         Gaussian(conf, jrnd.key(0))
 
 
+@pytest.mark.parametrize("noise_init", ["estimate", "configured"])
 @pytest.mark.parametrize("cov_value", [0.5, [0.5]])
-def test_gaussian_scalar_and_singleton_cov_broadcast_at_public_boundaries(
-    cov_value,
-):
-    """Scalar and length-1 cov broadcast; vector inputs are unchanged."""
+def test_gaussian_scalar_and_singleton_cov_broadcast(cov_value, noise_init):
+    """Scalar and length-1 cov broadcast at construction, with_cov, and initialize."""
     conf = _gaussian_conf(latent_dim=1, observation_dim=3)
     conf.cov = cov_value
+    conf.noise_init = noise_init
     g = Gaussian(conf, jrnd.key(0))
     chex.assert_shape(g.unconstrained_cov, (3,))
     chex.assert_trees_all_close(g.cov(), jnp.full((3,), 0.5), atol=1e-5)
@@ -552,6 +669,19 @@ def test_gaussian_scalar_and_singleton_cov_broadcast_at_public_boundaries(
     g_vec = g.with_cov(vec)
     chex.assert_trees_all_close(g_vec.cov(), vec, atol=1e-5)
 
+    y = jnp.zeros((2, 4, 3))
+    g_init = g.initialize(
+        jnp.broadcast_to(jnp.arange(4), (2, 4)),
+        y,
+        jnp.zeros((2, 4, 0)),
+        jnp.zeros((2, 4, 0)),
+    )
+    chex.assert_shape(g_init.unconstrained_cov, (3,))
+    if noise_init == "configured":
+        chex.assert_trees_all_close(g_init.cov(), jnp.full((3,), 0.5), atol=1e-5)
+    else:
+        chex.assert_tree_all_finite(g_init.cov())
+
 
 def test_gaussian_invalid_cov_length_raises_at_public_boundaries():
     conf = _gaussian_conf(latent_dim=1, observation_dim=3)
@@ -563,25 +693,6 @@ def test_gaussian_invalid_cov_length_raises_at_public_boundaries():
     g = Gaussian(conf, jrnd.key(0))
     with pytest.raises(ValueError):
         g.with_cov(jnp.asarray([0.1, 0.2]))
-
-
-@pytest.mark.parametrize("cov_value", [0.5, [0.5]])
-def test_gaussian_configured_broadcast_cov_stays_vector_after_initialize(
-    cov_value,
-):
-    conf = _gaussian_conf(latent_dim=1, observation_dim=3)
-    conf.cov = cov_value
-    conf.noise_init = "configured"
-    g = Gaussian(conf, jrnd.key(0))
-    y = jnp.zeros((2, 4, 3))
-    g_init = g.initialize(
-        jnp.broadcast_to(jnp.arange(4), (2, 4)),
-        y,
-        jnp.zeros((2, 4, 0)),
-        jnp.zeros((2, 4, 0)),
-    )
-    chex.assert_shape(g_init.unconstrained_cov, (3,))
-    chex.assert_trees_all_close(g_init.cov(), jnp.full((3,), 0.5), atol=1e-5)
 
 
 def test_gaussian_configured_initialize_restores_configured_cov():

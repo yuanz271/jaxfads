@@ -182,32 +182,30 @@ def nofilt_training_comparison():
     z_next = jnp.asarray(z_pca[:, 1:].reshape(-1, state_dim))
     a_ols = (z_next.T @ z_prev) @ jnp.linalg.inv(z_prev.T @ z_prev)
 
-    conf = OmegaConf.create(
-        {
-            "mode": "nofilt",
-            "state_dim": state_dim,
-            "observation_dim": obs_dim,
-            "seed": 0,
-            "mc_size": 8,
-            "approx": "MVN",
-            "approx_kwargs": {},
-            "dynamics": "LinearDynamics",
-            "integrator": "Identity",
-            "dropout": 0.0,
-            "nofilt_eps": 1e-6,
-            "dyn_conf": {
-                "input_dim": 0,
-                "context_dim": 0,
-            },
-            "enc_conf": {
-                "alpha_encoder": "PCAEncoder",
-            },
-            "obs_conf": {
-                "model": "PCAObservation",
-                "obs_var": 1e-4,
-            },
-        }
-    )
+    conf = OmegaConf.create({
+        "mode": "nofilt",
+        "state_dim": state_dim,
+        "observation_dim": obs_dim,
+        "seed": 0,
+        "mc_size": 8,
+        "approx": "MVN",
+        "approx_kwargs": {},
+        "dynamics": "LinearDynamics",
+        "integrator": "Identity",
+        "dropout": 0.0,
+        "nofilt_eps": 1e-6,
+        "dyn_conf": {
+            "input_dim": 0,
+            "context_dim": 0,
+        },
+        "enc_conf": {
+            "alpha_encoder": "PCAEncoder",
+        },
+        "obs_conf": {
+            "model": "PCAObservation",
+            "obs_var": 1e-4,
+        },
+    })
 
     model = XFADS(conf, jr.key(0))
 
@@ -232,15 +230,14 @@ def nofilt_training_comparison():
     covariates = jnp.zeros((n_trials, T, 0))
     data = (times, observations, controls, covariates)
 
-    trainer_conf = OmegaConf.create(
-        {
-            "seed": 0,
-            "learning_rate": 1e-2,
-            "max_epoch": 300,
-            "batch_size": 64,
-            "freeze_paths": ["alpha_encoder", "observation", "noise"],
-        }
-    )
+    trainer_conf = OmegaConf.create({
+        "seed": 0,
+        "learning_rate": 1e-2,
+        "max_epoch": 300,
+        "batch_size": 64,
+        "model_transformations": [],
+        "freeze_paths": ["alpha_encoder", "observation", "noise"],
+    })
 
     train_data, valid_data = train_test_split(
         data, rng=np.random.default_rng(0), test_size=32

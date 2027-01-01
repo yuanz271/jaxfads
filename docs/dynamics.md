@@ -18,7 +18,8 @@ z_{t+1} = Integrator(Dynamics, z_t, u_t, c_t)
 - `Integrator` defines how one-step updates are produced.
 - Process noise is stored as the free-form `XFADS.noise` array; Q
   initialization and closed-form updates are trainer policy supplied by
-  `MVNNoiseMstep`.
+  `MVNNoiseMstep`, which is enabled by default in
+  `trainer_conf.model_transformations` unless that list is overridden.
 
 Choose the dynamics/integrator pair that matches your model: if your
 `Dynamics.eval(...)` returns a derivative, use `Euler` or `RK4`; if it returns
@@ -69,8 +70,8 @@ Example:
 ```yaml
 dynamics: Functional
 integrator: Identity
-# Optional Q initialization/update: add a mvn_noise entry to
-# trainer_conf.model_transformations.
+# Q is managed by the default mvn_noise transform; override
+# trainer_conf.model_transformations to opt out.
 
 dyn_conf:
   fn_path: my_pkg.my_maps:my_transition
@@ -99,8 +100,10 @@ low-rank encoders `rank = K`) is required; when `L == K`, diagonal `MVN`
 `XFADS` initializes `model.noise` ($Q_f$) and `model.unconstrained_prior_natural`
 ($Q_0$) from the correlation-scaled kernel prior and declares
 `["dynamics.Af", "noise", "unconstrained_prior_natural"]` frozen via
-`model.frozen_paths()`. Omit `mvn_noise` from `trainer_conf.model_transformations`
-(the trainer rejects transforms that conflict with model-frozen paths).
+`model.frozen_paths()`. The default `trainer_conf.model_transformations` includes
+`mvn_noise`, which owns `noise` and is rejected by the trainer when it conflicts
+with `model.frozen_paths()`. Override `model_transformations` explicitly without
+`mvn_noise` (e.g. only `gaussian_observation`, or `[]`) so Q_f stays fixed.
 
 Example:
 
@@ -121,7 +124,7 @@ dyn_conf:
 
 trainer_conf:
   model_transformations:
-    - name: gaussian_observation  # omit mvn_noise so Q_f stays fixed
+    - name: gaussian_observation  # explicit list overrides default; Q_f stays fixed
 ```
 
 Because `XFADS.__call__` returns posterior moments in the $L$-dimensional
@@ -234,8 +237,8 @@ class MLPDynamics(Dynamics):
 ```yaml
 dynamics: OU
 integrator: Euler
-# Optional Q initialization/update: add a mvn_noise entry to
-# trainer_conf.model_transformations.
+# Q is managed by the default mvn_noise transform; override
+# trainer_conf.model_transformations to opt out.
 
 dyn_conf:
   theta: 2.0
@@ -249,8 +252,8 @@ dyn_conf:
 ```yaml
 dynamics: Identity
 integrator: Identity
-# Optional Q initialization/update: add a mvn_noise entry to
-# trainer_conf.model_transformations.
+# Q is managed by the default mvn_noise transform; override
+# trainer_conf.model_transformations to opt out.
 
 dyn_conf:
   input_dim: 0
@@ -265,8 +268,8 @@ Use this as the weakest built-in dynamics prior when you want
 ```yaml
 dynamics: MyDynamics
 integrator: Identity
-# Optional Q initialization/update: add a mvn_noise entry to
-# trainer_conf.model_transformations.
+# Q is managed by the default mvn_noise transform; override
+# trainer_conf.model_transformations to opt out.
 
 dyn_conf:
   input_dim: 0

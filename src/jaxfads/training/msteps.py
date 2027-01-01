@@ -11,14 +11,13 @@ from jax import numpy as jnp
 
 from ..constraints import _EPS
 from ..distributions.mvn import MVN
-from ..observations import Gaussian, quadratic_diag
+from ..observations import Gaussian, gaussian_sq_error
 from .transforms import register_model_transformation
 
 
-def _validate_update_rate(update_rate: float) -> float:
+def _validate_update_rate(update_rate: float) -> None:
     if not isfinite(update_rate) or not 0.0 < update_rate <= 1.0:
         raise ValueError("update_rate must be finite and in (0, 1]")
-    return float(update_rate)
 
 
 def _ema(current, target, rate):
@@ -61,10 +60,8 @@ def _exact_em_q_hat_full(q, residual, cov_t, cov_pred):
 
 
 def gaussian_observation_stat(t, y, mean, cov, readout):
-    mean_y = jax.vmap(jax.vmap(readout))(t, mean)
-    residual_sq = (y - mean_y) ** 2
-    propagated_var = quadratic_diag(readout.weight, cov)
-    return residual_sq + propagated_var
+    """Expected squared Gaussian observation residual for batched (N, T, ...)."""
+    return gaussian_sq_error(t, y, mean, cov, readout)
 
 
 @register_model_transformation("gaussian_observation")
@@ -97,11 +94,9 @@ class GaussianObservationMstep:
         r_current = likelihood.cov()
         r_target = jnp.where(counts > 0, sums / jnp.maximum(counts, 1), r_current)
         r_new = _ema(r_current, r_target, self.update_rate)
-        new_likelihood = likelihood.with_cov(r_new)
-        new_observation = eqx.tree_at(
-            lambda leaf: leaf.likelihood, observation, new_likelihood
+        return eqx.tree_at(
+            lambda leaf: leaf.observation.likelihood, model, likelihood.with_cov(r_new)
         )
-        return eqx.tree_at(lambda leaf: leaf.observation, model, new_observation)
 
     def frozen_paths(self, model) -> list[str]:
         likelihood = getattr(model.observation, "likelihood", None)
@@ -157,6 +152,8 @@ class MVNNoiseMstep:
                 "MVNNoiseMstep requires model.approx to be an MVN instance"
             )
         _natural, moment, predictive_moment = forward
+        if moment.shape[1] < 2:
+            return model
         unpack = jax.vmap(jax.vmap(approx.unpack))
         mean_t, cov_t = unpack(moment[:, 1:])
         mean_f, cov_pred = unpack(predictive_moment[:, 1:])

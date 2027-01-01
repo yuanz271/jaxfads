@@ -212,6 +212,59 @@ def test_mvn_noise_mstep_unchanged_by_zero_site_mc_causal():
     chex.assert_trees_all_close(q_new, q, atol=5e-5)
 
 
+@pytest.mark.parametrize("rank", [0, 2])
+def test_mvn_noise_mstep_t1_preserves_model_noise(gaussian_model_conf, rank):
+    """Direct M-step leaves model.noise untouched for T == 1."""
+    d = 2
+    gaussian_model_conf.state_dim = d
+    gaussian_model_conf.approx_kwargs = {"rank": rank}
+    plugin = MVNNoiseMstep(q_scale=0.25, q_prior_fraction=0.0)
+    model = plugin.initialize(XFADS(gaussian_model_conf, jrnd.key(0)), key=jrnd.key(1))
+    data = make_sample_data(
+        n_trials=4, n_steps=1, observation_dim=6, likelihood="Gaussian", seed=11
+    )
+    forward = model(*data, key=jrnd.key(2))
+    assert forward[1].shape[1] == 1
+
+    updated = plugin(model, data, forward, key=jrnd.key(3))
+    chex.assert_trees_all_close(updated.noise, model.noise, atol=0.0, rtol=0.0)
+    chex.assert_tree_all_finite(updated.noise)
+
+
+@pytest.mark.parametrize("rank", [0, 2])
+def test_train_mvn_noise_mstep_t1_preserves_initialized_q(gaussian_model_conf, rank):
+    """train() with the mvn_noise transform preserves Q at T == 1 (no NaNs)."""
+    d = 2
+    gaussian_model_conf.state_dim = d
+    gaussian_model_conf.approx_kwargs = {"rank": rank}
+    gaussian_model_conf.mc_size = 2
+    batch = device_batch_size(2)
+    data = make_sample_data(
+        n_trials=2 * batch,
+        n_steps=1,
+        observation_dim=6,
+        likelihood="Gaussian",
+        seed=13,
+    )
+    model = XFADS(gaussian_model_conf, jrnd.key(0))
+    trainer_conf = OmegaConf.create({
+        "max_epoch": 1,
+        "learning_rate": 1e-3,
+        "batch_size": batch,
+        "seed": 0,
+        "model_transformations": [
+            {"name": "gaussian_observation"},
+            {"name": "mvn_noise", "q_scale": 0.25, "q_prior_fraction": 0.0},
+        ],
+    })
+    trained = train(model, data, conf=trainer_conf)
+    expected_noise = model.approx.free_from_kw(scale=0.25)
+    chex.assert_trees_all_close(trained.noise, expected_noise, atol=1e-6, rtol=1e-6)
+    q = trained.approx.free_to_cov(trained.noise)
+    chex.assert_tree_all_finite(q)
+    chex.assert_trees_all_close(q, 0.25 * jnp.eye(d), atol=1e-5, rtol=1e-5)
+
+
 def test_mvn_noise_mstep_initializes_isotropic_q(gaussian_model_conf):
     """q_scale initializes Q to q_scale times identity."""
     gaussian_model_conf.state_dim = 3
@@ -545,6 +598,69 @@ def test_train_freeze_paths_keeps_selected_leaves_fixed(
     )
 
 
+@pytest.mark.parametrize(
+    "freeze_paths,transformation",
+    [
+        (["noise"], {"name": "mvn_noise", "q_scale": 0.25}),
+        (["noise.subleaf"], {"name": "mvn_noise", "q_scale": 0.25}),
+        (["observation"], {"name": "gaussian_observation"}),
+        (["observation.likelihood"], {"name": "gaussian_observation"}),
+    ],
+)
+def test_train_rejects_transform_frozen_path_overlapping_freeze_paths(
+    gaussian_model_conf,
+    trainer_config,
+    gaussian_sample_data,
+    freeze_paths,
+    transformation,
+):
+    """Exact or dot-prefix overlap between freeze_paths and a transform raises."""
+    trainer_config.freeze_paths = freeze_paths
+    trainer_config.model_transformations = [transformation]
+    model = XFADS(gaussian_model_conf, jrnd.key(0))
+    with pytest.raises(ValueError, match="conflicts with freeze_paths"):
+        train(model, gaussian_sample_data, conf=trainer_config)
+
+
+def test_train_freeze_paths_overlapping_model_frozen_paths_succeeds(
+    trainer_config,
+):
+    """Overlap between conf.freeze_paths and model.frozen_paths() is allowed."""
+    state_dim, obs_dim = 1, 3
+    conf = make_model_conf(
+        state_dim=state_dim,
+        observation_dim=obs_dim,
+        dynamics="HidaMatern",
+        integrator="Identity",
+        likelihood="Gaussian",
+        obs_cov=0.5,
+        readout_init=None,
+        mc_size=2,
+        dyn_conf={
+            "dt": 0.04,
+            "kernels": [{"sigma": 1.0, "rho": 0.5, "omega": 0.0, "order": 0}],
+        },
+        enc_conf={"dropout": None},
+    )
+    model = XFADS(conf, jrnd.key(0))
+    assert "noise" in model.frozen_paths()
+    batch = device_batch_size(2)
+    data = make_sample_data(
+        n_trials=2 * batch,
+        n_steps=4,
+        observation_dim=obs_dim,
+        likelihood="Gaussian",
+        seed=19,
+    )
+    trainer_config.batch_size = batch
+    trainer_config.freeze_paths = ["noise"]
+    noise_before = jnp.copy(model.noise)
+
+    trained = train(model, data, conf=trainer_config)
+    chex.assert_trees_all_close(trained.noise, noise_before, atol=0.0, rtol=0.0)
+    chex.assert_tree_all_finite(batch_loss(trained, data, jrnd.key(20)))
+
+
 def test_train_freeze_paths_invalid_path_raises(
     model_conf, trainer_config, sample_data
 ):
@@ -593,6 +709,31 @@ def test_gaussian_observation_stat_matches_dense_diag(
         dense_var = jax.vmap(jax.vmap(lambda cov: jnp.diag(C @ cov @ C.T)))(cov_z)
     expected = (y - mean_y) ** 2 + dense_var
     chex.assert_trees_all_close(stat, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_gaussian_observation_stat_matches_gaussian_eloglik_moments(
+    gaussian_model_conf, gaussian_sample_data
+):
+    """Per-entry expected squared residual reproduces Gaussian.eloglik_moments."""
+    model = XFADS(gaussian_model_conf, jrnd.key(0))
+    t, y, u, c = gaussian_sample_data
+    _, moment, _ = model(t, y, u, c, key=jrnd.key(1))
+    mean_f, cov_f = model.latent_moments(moment)
+    y_missing = y.at[0, 1, 2].set(jnp.nan)
+
+    readout = model.observation.readout
+    stat = gaussian_observation_stat(t, y_missing, mean_f, cov_f, readout)
+    r = model.observation.likelihood.cov()
+    valid = jnp.isfinite(y_missing)
+    from_stat = jnp.sum(
+        jnp.where(valid, -0.5 * (jnp.log(2.0 * jnp.pi * r) + stat / r), 0.0)
+    )
+    eloglik = jax.vmap(
+        jax.vmap(
+            lambda ti, yi, mi, ci: model.observation.eloglik_moments(ti, mi, ci, yi)
+        )
+    )(t, y_missing, mean_f, cov_f)
+    chex.assert_trees_all_close(from_stat, jnp.sum(eloglik), rtol=1e-5, atol=1e-5)
 
 
 def test_batch_elbo_accepts_1d_times(gaussian_model_conf, gaussian_sample_data):

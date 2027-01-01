@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import chex
 import jax
+import pytest
 from jax import Array
 from jax import numpy as jnp
 from jax import random as jr
@@ -31,14 +32,13 @@ from jaxfads.vi import elbo
 
 
 class _DummyModel:
-    """Minimal model duck-typing XFADS for core.filter / core._bismooth."""
+    """Minimal model duck-typing XFADS for core inference tests."""
 
     def __init__(self, approx, state_dim: int, mc_size: int = 1, cov: float = 1.0):
         self.approx = approx
         self.conf = SimpleNamespace(mc_size=mc_size)
         ident = Identity(SimpleNamespace(state_dim=state_dim), key=jr.key(0))
         self.transition = ident
-        self.backward = ident
         self.noise = approx.free_from_kw(scale=cov)
 
     def prior_natural(self):
@@ -62,37 +62,6 @@ def test_filter_shapes_and_finite(diag):
     nature_f, moment_f, moment_p = core.filter(model, key, jnp.arange(T), alpha, u, c)
 
     for arr in (nature_f, moment_f, moment_p):
-        chex.assert_shape(arr, (T, param_dim))
-        chex.assert_tree_all_finite(arr)
-
-
-def test_bismooth_shapes_and_finite():
-    """Pinned to use_sigma_points=False (not the shared `diag` fixture,
-    which now defaults to True): _bismooth is documented as not yet
-    production-ready (requires real backward dynamics; _DummyModel uses
-    Identity for both forward and backward as a placeholder), and
-    combining two identical forward/backward filtering passes can produce
-    a genuinely negative-definite natural-parameter sum here -- MC's tfd
-    sampling tolerates that silently, UT's explicit Cholesky correctly
-    does not. Unrelated to transition_points' own correctness; not
-    something to fix as part of that work."""
-    from jaxfads.distributions import MVN
-
-    state_dim, T = 2, 5
-    approx = MVN(dim=state_dim, rank=state_dim, use_sigma_points=False)
-    model = _DummyModel(approx, state_dim)
-    key = jr.key(1)
-    param_dim = approx.param_size()
-
-    alpha = jnp.zeros((T, param_dim))
-    u = jnp.zeros((T, 0))
-    c = jnp.zeros((T, 0))
-
-    nature_s, moment_s, moment_p = core._bismooth(
-        model, key, jnp.arange(T), alpha, u, c
-    )
-
-    for arr in (nature_s, moment_s, moment_p):
         chex.assert_shape(arr, (T, param_dim))
         chex.assert_tree_all_finite(arr)
 
@@ -139,6 +108,68 @@ def test_causal_zero_beta_reduces_to_alpha_filter(diag):
     chex.assert_trees_all_close(nature, check_nature, atol=1e-6)
     chex.assert_trees_all_close(moment, check_moment, atol=1e-6)
     chex.assert_trees_all_close(moment_p, check_moment_p, atol=1e-6)
+
+
+def test_causal_zero_beta_matches_filter_mc():
+    """Zero-site causal matches filter exactly and with CRN-coupled predictions."""
+    from jaxfads.distributions import MVN
+
+    state_dim, T, mc_size = 3, 5, 16
+    approx = MVN(dim=state_dim, rank=state_dim, use_sigma_points=False)
+    model = _DummyModel(approx, state_dim, mc_size=mc_size, cov=0.05)
+    key = jr.key(25)
+    param_dim = approx.param_size()
+
+    alpha = (
+        jnp.zeros((T, param_dim))
+        .at[:, :state_dim]
+        .set(jr.normal(jr.key(26), (T, state_dim)) * 0.2)
+    )
+    beta = jnp.zeros_like(alpha)
+    u = jnp.zeros((T, 0))
+    c = jnp.zeros((T, 0))
+
+    check_nature, check_moment, moment_p_f = core.filter(
+        model, key, jnp.arange(T), alpha, u, c
+    )
+    nature, moment, moment_p = core.causal(model, key, jnp.arange(T), alpha, beta, u, c)
+
+    assert jnp.array_equal(nature, check_nature)
+    assert jnp.array_equal(moment, check_moment)
+    chex.assert_trees_all_close(moment_p, moment_p_f, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "rank,use_sigma_points",
+    [(0, True), (0, False), (2, True), (2, False)],
+)
+def test_single_step_inference_modes(rank, use_sigma_points):
+    """T == 1 works across filter, smooth, causal, and nofilt for both layouts."""
+    from jaxfads.distributions import MVN
+
+    state_dim, T = 2, 1
+    approx = MVN(dim=state_dim, rank=rank, use_sigma_points=use_sigma_points)
+    model = _DummyModel(approx, state_dim, mc_size=8, cov=0.05)
+    key = jr.key(27)
+    param_dim = approx.param_size()
+
+    alpha = jnp.zeros((T, param_dim)).at[:, :state_dim].set(0.3)
+    beta = jnp.zeros((T, param_dim))
+    u = jnp.zeros((T, 0))
+    c = jnp.zeros((T, 0))
+
+    cases = (
+        core.filter(model, key, jnp.arange(T), alpha, u, c),
+        core.smooth(model, key, jnp.arange(T), alpha, beta, u, c),
+        core.causal(model, key, jnp.arange(T), alpha, beta, u, c),
+        core.nofilt(
+            model, key, jnp.arange(T), model.prior_natural()[None] + alpha, u, c
+        ),
+    )
+    for nature, moment, moment_p in cases:
+        for arr in (nature, moment, moment_p):
+            chex.assert_shape(arr, (T, param_dim))
+            chex.assert_tree_all_finite(arr)
 
 
 def test_causal_predictive_moments_pair_with_reconstructed_posterior(diag):
